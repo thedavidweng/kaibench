@@ -7,3 +7,5 @@ dist/
 *.nacp
 *.lst
 *.map
+__pycache__/
+*.py[cod]
