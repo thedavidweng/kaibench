@@ -11,7 +11,6 @@
 #include <fstream>
 #include <limits>
 #include <map>
-#include <sstream>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -503,9 +502,25 @@ bool read_report_file(const std::string& path,
         error_out = "Failed to open report file: " + path;
         return false;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    return deserialize_report_json_v1(oss.str(), out, error_out);
+    std::error_code size_ec;
+    const auto file_size = std::filesystem::file_size(path, size_ec);
+    if (size_ec) {
+        error_out = "Failed to size report file: " + path;
+        return false;
+    }
+    if (file_size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
+        error_out = "Report file is too large: " + path;
+        return false;
+    }
+    std::string contents(file_size, '\0');
+    if (file_size != 0U) {
+        ifs.read(contents.data(), static_cast<std::streamsize>(file_size));
+        if (ifs.gcount() != static_cast<std::streamsize>(file_size)) {
+            error_out = "Failed to read report file: " + path;
+            return false;
+        }
+    }
+    return deserialize_report_json_v1(contents, out, error_out);
 }
 
 HistoryLoadResult list_saved_reports(const std::string& directory,
