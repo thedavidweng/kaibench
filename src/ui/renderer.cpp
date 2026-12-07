@@ -108,15 +108,23 @@ enum class ResultErrorFormat {
     CodeAndReason,
 };
 
+enum class ResultSkipFormat {
+    Detailed,
+    ErrorReason,
+};
+
 void append_noncompleted_result_row(std::vector<InfoRow>& rows,
                                     const bench::WorkloadResult& result,
                                     ResultErrorFormat error_format,
-                                    bool terse_cancelled = true) {
-    if (result.status == bench::SubtestStatus::SkippedInsufficientMemory) {
+                                    bool terse_cancelled = true,
+                                    ResultSkipFormat skip_format = ResultSkipFormat::Detailed) {
+    if (skip_format == ResultSkipFormat::Detailed &&
+        result.status == bench::SubtestStatus::SkippedInsufficientMemory) {
         rows.push_back(InfoRow{result.display_name, skipped_memory_value(result), true, false});
         return;
     }
-    if (result.status == bench::SubtestStatus::SkippedInsufficientStorage) {
+    if (skip_format == ResultSkipFormat::Detailed &&
+        result.status == bench::SubtestStatus::SkippedInsufficientStorage) {
         rows.push_back(InfoRow{result.display_name, skipped_storage_value(result), true, false});
         return;
     }
@@ -2302,7 +2310,8 @@ std::vector<InfoRow> build_stress_result_rows(const platform::SystemProbeSnapsho
                 }
             }
         } else {
-            append_noncompleted_result_row(rows, r, ResultErrorFormat::ReasonOnly, false);
+            append_noncompleted_result_row(
+                rows, r, ResultErrorFormat::ReasonOnly, false, ResultSkipFormat::ErrorReason);
         }
     }
 
