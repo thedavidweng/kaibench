@@ -65,6 +65,7 @@ add_library(kaibench_core STATIC
     src/platform/system_probes.cpp
     src/report/comparison.cpp
     src/report/json_v1.cpp
+    src/report/json_v1_validate.cpp
     src/report/report_store.cpp
     src/ui/app_state.cpp
     src/ui/canvas.cpp
