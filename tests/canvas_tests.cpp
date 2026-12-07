@@ -39,6 +39,23 @@ KB_TEST(canvas_handles_zero_dimensions_or_null_buffer_without_crashing) {
     KB_EXPECT_EQ(Color::from_rgb(0x10, 0x11, 0x14).to_abgr8888(), 0xFF141110U);
 }
 
+KB_TEST(canvas_blend_mask_clips_once_skips_zero_and_blends_exactly) {
+    std::vector<std::uint32_t> pixels(4U * 3U, Color::from_rgb(10, 20, 30).to_abgr8888());
+    Canvas canvas(pixels.data(), 4, 3, 4);
+    const std::vector<std::uint8_t> mask{0U, 129U, 255U, 255U, 0U, 129U};
+    const Color color = Color::from_rgb(200, 100, 50);
+
+    canvas.blend_mask_px(-1, 0, 3, 2, mask.data(), color);
+
+    const auto blended = Color::from_rgb(106, 60, 40).to_abgr8888();
+    const auto opaque = Color::from_rgb(200, 100, 50).to_abgr8888();
+    const auto untouched = Color::from_rgb(10, 20, 30).to_abgr8888();
+    KB_EXPECT_EQ(pixels[0], blended);
+    KB_EXPECT_EQ(pixels[1], opaque);
+    KB_EXPECT_EQ(pixels[4], untouched);
+    KB_EXPECT_EQ(pixels[5], blended);
+}
+
 KB_TEST(canvas_distinguishes_native_720p_native_1080p_and_upscaled_720p) {
     using kaibench::ui::FramebufferScalingKind;
     std::vector<std::uint32_t> px_720(1280U * 720U, 0U);

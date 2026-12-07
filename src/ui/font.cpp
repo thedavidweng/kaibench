@@ -32,6 +32,9 @@ struct Glyph {
 class GlyphCache {
 public:
     GlyphCache() {
+        for (auto& table : ascii_slots_) {
+            table.fill(kSlotUnresolved);
+        }
         if (FT_Init_FreeType(&library_) != 0) {
             throw std::runtime_error("FreeType initialization failed");
         }
@@ -70,15 +73,7 @@ public:
                       std::optional<FontSlot> active_slot = std::nullopt) {
         const i18n::Language lang = i18n::current_language();
         // A codepoint no face covers renders the Standard face's missing-glyph box.
-        const FontSlot slot =
-            select_font_slot(
-                codepoint, lang,
-                [this](FontSlot s, std::uint32_t cp) {
-                    FT_Face face = faces_[static_cast<std::size_t>(s)];
-                    return face != nullptr && FT_Get_Char_Index(face, cp) != 0;
-                },
-                active_slot)
-                .value_or(FontSlot::Standard);
+        const FontSlot slot = resolve_slot(codepoint, lang, active_slot);
         const std::uint64_t key = (static_cast<std::uint64_t>(size_px) << 32U) |
                                   (static_cast<std::uint64_t>(slot) << 24U) | codepoint;
         if (const auto it = glyphs_.find(key); it != glyphs_.end()) {
@@ -112,6 +107,55 @@ public:
     }
 
 private:
+    static constexpr std::uint8_t kSlotUnresolved = 0xFFU;
+    static constexpr std::uint8_t kSlotMissing = 0xFEU;
+
+    bool has_glyph(FontSlot slot, std::uint32_t codepoint) const {
+        FT_Face face = faces_[static_cast<std::size_t>(slot)];
+        return face != nullptr && FT_Get_Char_Index(face, codepoint) != 0;
+    }
+
+    std::uint8_t resolve_uncached(std::uint32_t codepoint,
+                                  i18n::Language lang,
+                                  std::optional<FontSlot> active_slot) const {
+        if (active_slot.has_value() && is_combining_mark(codepoint) &&
+            has_glyph(*active_slot, codepoint)) {
+            return static_cast<std::uint8_t>(*active_slot);
+        }
+        for (const FontSlot slot : font_priority(lang)) {
+            if (has_glyph(slot, codepoint)) {
+                return static_cast<std::uint8_t>(slot);
+            }
+        }
+        return kSlotMissing;
+    }
+
+    FontSlot resolve_slot(std::uint32_t codepoint,
+                          i18n::Language lang,
+                          std::optional<FontSlot> active_slot) {
+        const auto lang_index = static_cast<std::size_t>(lang);
+        std::uint32_t cache_key = codepoint;
+        if (codepoint >= 0x80U && active_slot.has_value() && is_combining_mark(codepoint)) {
+            cache_key |= (static_cast<std::uint32_t>(*active_slot) + 1U) << 24U;
+        }
+        std::uint8_t resolved = kSlotUnresolved;
+        if (codepoint < 0x80U) {
+            resolved = ascii_slots_[lang_index][codepoint];
+        } else if (const auto it = non_ascii_slots_[lang_index].find(cache_key);
+                   it != non_ascii_slots_[lang_index].end()) {
+            resolved = it->second;
+        }
+        if (resolved == kSlotUnresolved) {
+            resolved = resolve_uncached(codepoint, lang, active_slot);
+            if (codepoint < 0x80U) {
+                ascii_slots_[lang_index][codepoint] = resolved;
+            } else {
+                non_ascii_slots_[lang_index].emplace(cache_key, resolved);
+            }
+        }
+        return resolved == kSlotMissing ? FontSlot::Standard : static_cast<FontSlot>(resolved);
+    }
+
     void release() {
         for (FT_Face& face : faces_) {
             if (face != nullptr) {
@@ -126,6 +170,9 @@ private:
     FT_Library library_{nullptr};
     std::array<FT_Face, kFontSlotCount> faces_{};
     std::array<std::int32_t, kFontSlotCount> face_size_px_{};
+    std::array<std::array<std::uint8_t, 0x80U>, i18n::kLanguageCount> ascii_slots_{};
+    std::array<std::unordered_map<std::uint32_t, std::uint8_t>, i18n::kLanguageCount>
+        non_ascii_slots_{};
     std::unordered_map<std::uint64_t, Glyph> glyphs_{};
 };
 
@@ -150,42 +197,38 @@ std::int32_t measure_px(std::string_view text, std::int32_t size_px) {
     return width;
 }
 
-void draw_px(Canvas& canvas,
-             std::int32_t pen_x,
-             std::int32_t top_px,
-             std::string_view text,
-             std::int32_t size_px,
-             Color color) {
+std::int32_t draw_px(Canvas& canvas,
+                     std::int32_t pen_x,
+                     std::int32_t top_px,
+                     std::string_view text,
+                     std::int32_t size_px,
+                     Color color) {
     const std::int32_t baseline = top_px + (size_px * 4 + 2) / 5;
+    const std::int32_t start_x = pen_x;
     std::size_t pos = 0U;
     std::optional<FontSlot> active_slot;
     while (pos < text.size()) {
         const auto resolved = glyph_cache().get(next_utf8(text, pos), size_px, active_slot);
         active_slot = resolved.slot;
         const Glyph& g = resolved.glyph;
-        const std::int32_t x0 = pen_x + g.left;
-        const std::int32_t y0 = baseline - g.top;
-        for (std::int32_t row = 0; row < g.rows; ++row) {
-            for (std::int32_t col = 0; col < g.width; ++col) {
-                canvas.blend_pixel_px(
-                    x0 + col, y0 + row, color,
-                    g.coverage[static_cast<std::size_t>(row) * static_cast<std::size_t>(g.width) +
-                               static_cast<std::size_t>(col)]);
-            }
-        }
+        canvas.blend_mask_px(pen_x + g.left, baseline - g.top, g.width, g.rows,
+                             g.coverage.data(), color);
         pen_x += g.advance;
     }
+    return pen_x - start_x;
 }
 
-/// Returns text unchanged when it fits in max_px, otherwise the longest prefix plus an ellipsis.
-std::string fit_px(std::string_view text, std::int32_t size_px, std::int32_t max_px) {
-    if (measure_px(text, size_px) <= max_px) {
-        return std::string(text);
-    }
-    std::int32_t width = measure_px(kEllipsis, size_px);
-    if (width > max_px) {
-        return {};
-    }
+struct FittedText {
+    std::size_t prefix_bytes{0};
+    bool append_ellipsis{false};
+    std::int32_t width_px{0};
+};
+
+/// Measures once, keeping the longest prefix that leaves room for an ellipsis when needed.
+FittedText fit_px(std::string_view text, std::int32_t size_px, std::int32_t max_px) {
+    const std::int32_t ellipsis_width = measure_px(kEllipsis, size_px);
+    std::int32_t width = 0;
+    std::int32_t fitting_width = 0;
     std::size_t pos = 0U;
     std::size_t fitting = 0U;
     std::optional<FontSlot> active_slot;
@@ -193,10 +236,32 @@ std::string fit_px(std::string_view text, std::int32_t size_px, std::int32_t max
         const auto resolved = glyph_cache().get(next_utf8(text, pos), size_px, active_slot);
         active_slot = resolved.slot;
         width += resolved.glyph.advance;
-        if (width > max_px) break;
-        fitting = pos;
+        if (width + ellipsis_width <= max_px) {
+            fitting = pos;
+            fitting_width = width;
+        }
     }
-    return std::string(text.substr(0, fitting)) + std::string(kEllipsis);
+    if (width <= max_px) {
+        return {text.size(), false, width};
+    }
+    if (ellipsis_width > max_px) {
+        return {};
+    }
+    return {fitting, true, fitting_width + ellipsis_width};
+}
+
+void draw_fitted_px(Canvas& canvas,
+                    std::int32_t pen_x,
+                    std::int32_t top_px,
+                    std::string_view text,
+                    const FittedText& fitted,
+                    std::int32_t size_px,
+                    Color color) {
+    const std::int32_t prefix_width =
+        draw_px(canvas, pen_x, top_px, text.substr(0, fitted.prefix_bytes), size_px, color);
+    if (fitted.append_ellipsis) {
+        draw_px(canvas, pen_x + prefix_width, top_px, kEllipsis, size_px, color);
+    }
 }
 
 }  // namespace
@@ -238,8 +303,8 @@ void draw_text_clipped(Canvas& canvas,
     }
     const std::int32_t size_px = size_px_for(canvas, logical_y, font_size_logical);
     const std::int32_t max_px = canvas.scale_x(logical_x + max_width_logical) - canvas.scale_x(logical_x);
-    draw_px(canvas, canvas.scale_x(logical_x), canvas.scale_y(logical_y),
-            fit_px(text, size_px, max_px), size_px, color);
+    draw_fitted_px(canvas, canvas.scale_x(logical_x), canvas.scale_y(logical_y), text,
+                   fit_px(text, size_px, max_px), size_px, color);
 }
 
 void draw_text_right(Canvas& canvas,
@@ -255,9 +320,9 @@ void draw_text_right(Canvas& canvas,
     const std::int32_t size_px = size_px_for(canvas, logical_y, font_size_logical);
     const std::int32_t right_px = canvas.scale_x(logical_right);
     const std::int32_t max_px = right_px - canvas.scale_x(logical_right - max_width_logical);
-    const std::string fitted = fit_px(text, size_px, max_px);
-    draw_px(canvas, right_px - measure_px(fitted, size_px), canvas.scale_y(logical_y), fitted,
-            size_px, color);
+    const FittedText fitted = fit_px(text, size_px, max_px);
+    draw_fitted_px(canvas, right_px - fitted.width_px, canvas.scale_y(logical_y), text, fitted,
+                   size_px, color);
 }
 
 void draw_text_centered(Canvas& canvas,
@@ -273,10 +338,9 @@ void draw_text_centered(Canvas& canvas,
     const std::int32_t size_px = size_px_for(canvas, logical_y, font_size_logical);
     const std::int32_t left_px = canvas.scale_x(logical_x);
     const std::int32_t width_px = canvas.scale_x(logical_x + width_logical) - left_px;
-    const std::string fitted = fit_px(text, size_px, width_px);
-    const std::int32_t text_px = measure_px(fitted, size_px);
-    draw_px(canvas, left_px + std::max(0, (width_px - text_px) / 2), canvas.scale_y(logical_y),
-            fitted, size_px, color);
+    const FittedText fitted = fit_px(text, size_px, width_px);
+    draw_fitted_px(canvas, left_px + std::max(0, (width_px - fitted.width_px) / 2),
+                   canvas.scale_y(logical_y), text, fitted, size_px, color);
 }
 
 }  // namespace kaibench::ui

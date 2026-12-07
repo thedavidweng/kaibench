@@ -72,6 +72,13 @@ public:
     void put_pixel_px(std::int32_t x, std::int32_t y, Color color) noexcept;
     /// Blends color over the existing pixel with coverage 0..255 (glyph antialiasing).
     void blend_pixel_px(std::int32_t x, std::int32_t y, Color color, std::uint8_t coverage) noexcept;
+    /// Blends a row-major coverage mask, clipping the whole mask once before blending.
+    void blend_mask_px(std::int32_t x,
+                       std::int32_t y,
+                       std::int32_t w,
+                       std::int32_t h,
+                       const std::uint8_t* coverage,
+                       Color color) noexcept;
     void fill_rect_px(std::int32_t x,
                       std::int32_t y,
                       std::int32_t w,
@@ -120,6 +127,8 @@ public:
     [[nodiscard]] std::string scaling_label() const;
 
 private:
+    void blend_uncovered_px(std::uint32_t& dst_px, Color color, std::uint8_t coverage) noexcept;
+
     std::uint32_t* pixels_{nullptr};
     std::int32_t width_px_{0};
     std::int32_t height_px_{0};

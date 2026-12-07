@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace kaibench::ui {
 
@@ -55,6 +56,88 @@ std::uint8_t coverage_from_hits_16(int hits) noexcept {
     if (hits <= 0) return 0U;
     if (hits >= 16) return 255U;
     return static_cast<std::uint8_t>((hits * 255 + 8) / 16);
+}
+
+std::uint32_t div255_round(std::uint32_t t) noexcept {
+    return ((t + 128U) + ((t + 127U) >> 8U)) >> 8U;
+}
+
+struct DistanceBounds8 {
+    std::int64_t nearest2{0};
+    std::int64_t farthest2{0};
+};
+
+struct CircleRejection8 {
+    std::int64_t cx8{0};
+    std::int64_t cy8{0};
+    std::int64_t outer2{0};
+    std::int64_t inner2{0};
+};
+
+DistanceBounds8 circle_sample_distance_bounds8(std::int32_t px,
+                                               std::int32_t py,
+                                               std::int64_t cx8,
+                                               std::int64_t cy8) noexcept {
+    const std::int64_t x0 = static_cast<std::int64_t>(px) * 8 + 1;
+    const std::int64_t y0 = static_cast<std::int64_t>(py) * 8 + 1;
+    const std::int64_t x1 = x0 + 6;
+    const std::int64_t y1 = y0 + 6;
+    const std::int64_t nearest_x = std::clamp(cx8, x0, x1);
+    const std::int64_t nearest_y = std::clamp(cy8, y0, y1);
+    const std::int64_t ndx = cx8 - nearest_x;
+    const std::int64_t ndy = cy8 - nearest_y;
+    const std::int64_t fdx = std::max(std::llabs(cx8 - x0), std::llabs(cx8 - x1));
+    const std::int64_t fdy = std::max(std::llabs(cy8 - y0), std::llabs(cy8 - y1));
+    return {ndx * ndx + ndy * ndy, fdx * fdx + fdy * fdy};
+}
+
+template <typename Contains>
+void rasterize_ssaa_box(Canvas& canvas,
+                        std::int32_t bx0,
+                        std::int32_t by0,
+                        std::int32_t bx1,
+                        std::int32_t by1,
+                        Color color,
+                        Contains&& contains,
+                        const CircleRejection8* circle_reject = nullptr) noexcept {
+    const std::int32_t cx0 = std::max<std::int32_t>(0, bx0);
+    const std::int32_t cy0 = std::max<std::int32_t>(0, by0);
+    const std::int32_t cx1 = std::min<std::int32_t>(canvas.width_px(), bx1);
+    const std::int32_t cy1 = std::min<std::int32_t>(canvas.height_px(), by1);
+    for (std::int32_t py = cy0; py < cy1; ++py) {
+        for (std::int32_t px = cx0; px < cx1; ++px) {
+            bool fully_inside = false;
+            if (circle_reject != nullptr) {
+                const DistanceBounds8 bounds =
+                    circle_sample_distance_bounds8(px, py, circle_reject->cx8, circle_reject->cy8);
+                const bool outside_outer = bounds.nearest2 > circle_reject->outer2;
+                const bool inside_hole =
+                    circle_reject->inner2 > 0 && bounds.farthest2 < circle_reject->inner2;
+                if (outside_outer || inside_hole) {
+                    continue;
+                }
+                const bool clear_of_hole =
+                    circle_reject->inner2 == 0 || bounds.nearest2 > circle_reject->inner2;
+                fully_inside = bounds.farthest2 <= circle_reject->outer2 && clear_of_hole;
+            }
+            int hits = 16;
+            if (!fully_inside) {
+                hits = 0;
+                for (int sy = 0; sy < 4; ++sy) {
+                    const std::int64_t sy8 = static_cast<std::int64_t>(py) * 8 + sy * 2 + 1;
+                    for (int sx = 0; sx < 4; ++sx) {
+                        const std::int64_t sx8 = static_cast<std::int64_t>(px) * 8 + sx * 2 + 1;
+                        if (contains(sx8, sy8)) {
+                            ++hits;
+                        }
+                    }
+                }
+            }
+            if (hits > 0) {
+                canvas.blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -166,6 +249,34 @@ void Canvas::put_pixel_px(std::int32_t x, std::int32_t y, Color color) noexcept 
             static_cast<std::size_t>(x)] = color.to_abgr8888();
 }
 
+void Canvas::blend_uncovered_px(std::uint32_t& dst_px,
+                                Color color,
+                                std::uint8_t coverage) noexcept {
+    if (coverage == 0U) {
+        return;
+    }
+    const std::uint32_t eff_alpha = div255_round(
+        static_cast<std::uint32_t>(coverage) * static_cast<std::uint32_t>(color.a));
+    if (eff_alpha == 0U) {
+        return;
+    }
+    if (eff_alpha == 255U) {
+        dst_px = Color{color.r, color.g, color.b, 255}.to_abgr8888();
+        return;
+    }
+    const std::uint32_t dst_r = dst_px & 0xFFU;
+    const std::uint32_t dst_g = (dst_px >> 8U) & 0xFFU;
+    const std::uint32_t dst_b = (dst_px >> 16U) & 0xFFU;
+    const std::uint32_t inv = 255U - eff_alpha;
+    const auto out_r = static_cast<std::uint8_t>(
+        div255_round(dst_r * inv + static_cast<std::uint32_t>(color.r) * eff_alpha));
+    const auto out_g = static_cast<std::uint8_t>(
+        div255_round(dst_g * inv + static_cast<std::uint32_t>(color.g) * eff_alpha));
+    const auto out_b = static_cast<std::uint8_t>(
+        div255_round(dst_b * inv + static_cast<std::uint32_t>(color.b) * eff_alpha));
+    dst_px = Color{out_r, out_g, out_b, 255}.to_abgr8888();
+}
+
 void Canvas::blend_pixel_px(std::int32_t x,
                             std::int32_t y,
                             Color color,
@@ -174,29 +285,44 @@ void Canvas::blend_pixel_px(std::int32_t x,
         stride_pixels_ < width_px_ || coverage == 0U) {
         return;
     }
-    const std::uint32_t eff_alpha =
-        (static_cast<std::uint32_t>(coverage) * static_cast<std::uint32_t>(color.a) + 127U) / 255U;
-    if (eff_alpha == 0U) {
-        return;
-    }
-    std::uint32_t& dst_px =
+    blend_uncovered_px(
         pixels_[static_cast<std::size_t>(y) * static_cast<std::size_t>(stride_pixels_) +
-                static_cast<std::size_t>(x)];
-    if (eff_alpha >= 255U) {
-        dst_px = Color{color.r, color.g, color.b, 255}.to_abgr8888();
+                static_cast<std::size_t>(x)],
+        color, coverage);
+}
+
+void Canvas::blend_mask_px(std::int32_t x,
+                           std::int32_t y,
+                           std::int32_t w,
+                           std::int32_t h,
+                           const std::uint8_t* coverage,
+                           Color color) noexcept {
+    if (pixels_ == nullptr || coverage == nullptr || width_px_ <= 0 || height_px_ <= 0 ||
+        stride_pixels_ < width_px_ || w <= 0 || h <= 0) {
         return;
     }
-    const std::uint32_t dst_r = dst_px & 0xFFU;
-    const std::uint32_t dst_g = (dst_px >> 8U) & 0xFFU;
-    const std::uint32_t dst_b = (dst_px >> 16U) & 0xFFU;
-    const std::uint32_t inv = 255U - eff_alpha;
-    const auto out_r =
-        static_cast<std::uint8_t>((dst_r * inv + static_cast<std::uint32_t>(color.r) * eff_alpha + 127U) / 255U);
-    const auto out_g =
-        static_cast<std::uint8_t>((dst_g * inv + static_cast<std::uint32_t>(color.g) * eff_alpha + 127U) / 255U);
-    const auto out_b =
-        static_cast<std::uint8_t>((dst_b * inv + static_cast<std::uint32_t>(color.b) * eff_alpha + 127U) / 255U);
-    dst_px = Color{out_r, out_g, out_b, 255}.to_abgr8888();
+    const std::int32_t x0 = std::max<std::int32_t>(0, x);
+    const std::int32_t y0 = std::max<std::int32_t>(0, y);
+    const std::int32_t x1 = static_cast<std::int32_t>(
+        std::min<std::int64_t>(width_px_, static_cast<std::int64_t>(x) + w));
+    const std::int32_t y1 = static_cast<std::int32_t>(
+        std::min<std::int64_t>(height_px_, static_cast<std::int64_t>(y) + h));
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    for (std::int32_t py = y0; py < y1; ++py) {
+        const std::uint8_t* mask_row =
+            coverage + (static_cast<std::size_t>(py - y) * static_cast<std::size_t>(w)) +
+            static_cast<std::size_t>(x0 - x);
+        std::uint32_t* dst_row =
+            pixels_ + static_cast<std::size_t>(py) * static_cast<std::size_t>(stride_pixels_);
+        for (std::int32_t px = x0; px < x1; ++px) {
+            const std::uint8_t cov = mask_row[px - x0];
+            if (cov != 0U) {
+                blend_uncovered_px(dst_row[px], color, cov);
+            }
+        }
+    }
 }
 
 void Canvas::fill_rect_px(std::int32_t x,
@@ -294,34 +420,21 @@ void Canvas::fill_logical_rounded_rect(std::int32_t x,
     const std::int64_t y1_8 = static_cast<std::int64_t>(y1) * 8;
     const std::int64_t r8 = static_cast<std::int64_t>(r) * 8;
 
-    auto draw_corner_box = [&](std::int32_t bx0, std::int32_t by0, std::int32_t bx1, std::int32_t by1) {
-        const std::int32_t cx0 = std::max<std::int32_t>(0, bx0);
-        const std::int32_t cy0 = std::max<std::int32_t>(0, by0);
-        const std::int32_t cx1 = std::min<std::int32_t>(width_px_, bx1);
-        const std::int32_t cy1 = std::min<std::int32_t>(height_px_, by1);
-        for (std::int32_t py = cy0; py < cy1; ++py) {
-            for (std::int32_t px = cx0; px < cx1; ++px) {
-                int hits = 0;
-                for (int sy = 0; sy < 4; ++sy) {
-                    const std::int64_t sy8 = static_cast<std::int64_t>(py) * 8 + sy * 2 + 1;
-                    for (int sx = 0; sx < 4; ++sx) {
-                        const std::int64_t sx8 = static_cast<std::int64_t>(px) * 8 + sx * 2 + 1;
-                        if (inside_rounded_rect_sub8(sx8, sy8, x0_8, y0_8, x1_8, y1_8, r8)) {
-                            ++hits;
-                        }
-                    }
-                }
-                if (hits > 0) {
-                    blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
-                }
-            }
-        }
+    auto contains = [&](std::int64_t sx8, std::int64_t sy8) {
+        return inside_rounded_rect_sub8(sx8, sy8, x0_8, y0_8, x1_8, y1_8, r8);
+    };
+    const std::int64_t r2_8 = r8 * r8;
+    auto draw_corner_box = [&](std::int32_t bx0, std::int32_t by0, std::int32_t bx1,
+                               std::int32_t by1, std::int64_t corner_cx8,
+                               std::int64_t corner_cy8) {
+        const CircleRejection8 reject{corner_cx8, corner_cy8, r2_8, 0};
+        rasterize_ssaa_box(*this, bx0, by0, bx1, by1, color, contains, &reject);
     };
 
-    draw_corner_box(x0, y0, x0 + r, y0 + r);
-    draw_corner_box(x1 - r, y0, x1, y0 + r);
-    draw_corner_box(x0, y1 - r, x0 + r, y1);
-    draw_corner_box(x1 - r, y1 - r, x1, y1);
+    draw_corner_box(x0, y0, x0 + r, y0 + r, x0_8 + r8, y0_8 + r8);
+    draw_corner_box(x1 - r, y0, x1, y0 + r, x1_8 - r8, y0_8 + r8);
+    draw_corner_box(x0, y1 - r, x0 + r, y1, x0_8 + r8, y1_8 - r8);
+    draw_corner_box(x1 - r, y1 - r, x1, y1, x1_8 - r8, y1_8 - r8);
 }
 
 void Canvas::draw_logical_rounded_border(std::int32_t x,
@@ -362,37 +475,26 @@ void Canvas::draw_logical_rounded_border(std::int32_t x,
     const std::int64_t t8 = static_cast<std::int64_t>(t) * 8;
     const std::int64_t r_in_8 = static_cast<std::int64_t>(r_inner) * 8;
 
-    auto draw_corner_box = [&](std::int32_t bx0, std::int32_t by0, std::int32_t bx1, std::int32_t by1) {
-        const std::int32_t cx0 = std::max<std::int32_t>(0, bx0);
-        const std::int32_t cy0 = std::max<std::int32_t>(0, by0);
-        const std::int32_t cx1 = std::min<std::int32_t>(width_px_, bx1);
-        const std::int32_t cy1 = std::min<std::int32_t>(height_px_, by1);
-        for (std::int32_t py = cy0; py < cy1; ++py) {
-            for (std::int32_t px = cx0; px < cx1; ++px) {
-                int hits = 0;
-                for (int sy = 0; sy < 4; ++sy) {
-                    const std::int64_t sy8 = static_cast<std::int64_t>(py) * 8 + sy * 2 + 1;
-                    for (int sx = 0; sx < 4; ++sx) {
-                        const std::int64_t sx8 = static_cast<std::int64_t>(px) * 8 + sx * 2 + 1;
-                        if (inside_rounded_rect_sub8(sx8, sy8, x0_8, y0_8, x1_8, y1_8, r8) &&
-                            !inside_rounded_rect_sub8(
-                                sx8, sy8, x0_8 + t8, y0_8 + t8, x1_8 - t8, y1_8 - t8, r_in_8)) {
-                            ++hits;
-                        }
-                    }
-                }
-                if (hits > 0) {
-                    blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
-                }
-            }
-        }
+    auto contains = [&](std::int64_t sx8, std::int64_t sy8) {
+        return inside_rounded_rect_sub8(sx8, sy8, x0_8, y0_8, x1_8, y1_8, r8) &&
+               !inside_rounded_rect_sub8(sx8, sy8, x0_8 + t8, y0_8 + t8, x1_8 - t8,
+                                         y1_8 - t8, r_in_8);
+    };
+    const std::int64_t r_out2_8 = r8 * r8;
+    const std::int64_t r_in2_8 = r_in_8 * r_in_8;
+    auto draw_corner_box = [&](std::int32_t bx0, std::int32_t by0, std::int32_t bx1,
+                               std::int32_t by1, std::int64_t corner_cx8,
+                               std::int64_t corner_cy8) {
+        const CircleRejection8 reject{corner_cx8, corner_cy8, r_out2_8, r_in2_8};
+        rasterize_ssaa_box(*this, bx0, by0, bx1, by1, color, contains,
+                           r_inner > 0 ? &reject : nullptr);
     };
 
     const std::int32_t span = std::max(r, t);
-    draw_corner_box(x0, y0, x0 + span, y0 + span);
-    draw_corner_box(x1 - span, y0, x1, y0 + span);
-    draw_corner_box(x0, y1 - span, x0 + span, y1);
-    draw_corner_box(x1 - span, y1 - span, x1, y1);
+    draw_corner_box(x0, y0, x0 + span, y0 + span, x0_8 + r8, y0_8 + r8);
+    draw_corner_box(x1 - span, y0, x1, y0 + span, x1_8 - r8, y0_8 + r8);
+    draw_corner_box(x0, y1 - span, x0 + span, y1, x0_8 + r8, y1_8 - r8);
+    draw_corner_box(x1 - span, y1 - span, x1, y1, x1_8 - r8, y1_8 - r8);
 }
 
 void Canvas::fill_logical_circle(std::int32_t cx,
@@ -410,25 +512,14 @@ void Canvas::fill_logical_circle(std::int32_t cx,
     const std::int64_t cx8 = static_cast<std::int64_t>(pcx) * 8 + 4;
     const std::int64_t cy8 = static_cast<std::int64_t>(pcy) * 8 + 4;
 
-    for (std::int32_t dy = -pr - 1; dy <= pr + 1; ++dy) {
-        for (std::int32_t dx = -pr - 1; dx <= pr + 1; ++dx) {
-            const std::int32_t px = pcx + dx;
-            const std::int32_t py = pcy + dy;
-            int hits = 0;
-            for (int sy = 0; sy < 4; ++sy) {
-                const std::int64_t ddy = static_cast<std::int64_t>(py) * 8 + sy * 2 + 1 - cy8;
-                for (int sx = 0; sx < 4; ++sx) {
-                    const std::int64_t ddx = static_cast<std::int64_t>(px) * 8 + sx * 2 + 1 - cx8;
-                    if (ddx * ddx + ddy * ddy <= r2) {
-                        ++hits;
-                    }
-                }
-            }
-            if (hits > 0) {
-                blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
-            }
-        }
-    }
+    auto contains = [&](std::int64_t sx8, std::int64_t sy8) {
+        const std::int64_t ddx = sx8 - cx8;
+        const std::int64_t ddy = sy8 - cy8;
+        return ddx * ddx + ddy * ddy <= r2;
+    };
+    const CircleRejection8 reject{cx8, cy8, r2, 0};
+    rasterize_ssaa_box(*this, pcx - pr - 1, pcy - pr - 1, pcx + pr + 2, pcy + pr + 2,
+                       color, contains, &reject);
 }
 
 void Canvas::draw_logical_circle(std::int32_t cx,
@@ -449,26 +540,15 @@ void Canvas::draw_logical_circle(std::int32_t cx,
     const std::int64_t cx8 = static_cast<std::int64_t>(pcx) * 8 + 4;
     const std::int64_t cy8 = static_cast<std::int64_t>(pcy) * 8 + 4;
 
-    for (std::int32_t dy = -pr - 1; dy <= pr + 1; ++dy) {
-        for (std::int32_t dx = -pr - 1; dx <= pr + 1; ++dx) {
-            const std::int32_t px = pcx + dx;
-            const std::int32_t py = pcy + dy;
-            int hits = 0;
-            for (int sy = 0; sy < 4; ++sy) {
-                const std::int64_t ddy = static_cast<std::int64_t>(py) * 8 + sy * 2 + 1 - cy8;
-                for (int sx = 0; sx < 4; ++sx) {
-                    const std::int64_t ddx = static_cast<std::int64_t>(px) * 8 + sx * 2 + 1 - cx8;
-                    const std::int64_t d2 = ddx * ddx + ddy * ddy;
-                    if (d2 <= r_out2 && d2 >= r_in2) {
-                        ++hits;
-                    }
-                }
-            }
-            if (hits > 0) {
-                blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
-            }
-        }
-    }
+    auto contains = [&](std::int64_t sx8, std::int64_t sy8) {
+        const std::int64_t ddx = sx8 - cx8;
+        const std::int64_t ddy = sy8 - cy8;
+        const std::int64_t d2 = ddx * ddx + ddy * ddy;
+        return d2 <= r_out2 && d2 >= r_in2;
+    };
+    const CircleRejection8 reject{cx8, cy8, r_out2, r_in2};
+    rasterize_ssaa_box(*this, pcx - pr - 1, pcy - pr - 1, pcx + pr + 2, pcy + pr + 2,
+                       color, contains, &reject);
 }
 
 }  // namespace kaibench::ui
