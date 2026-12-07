@@ -1260,18 +1260,23 @@ bool deserialize_report_json_v1(std::string_view json_text,
 
     const JsonObject* bi = nullptr;
     if (!require_obj_field(*obj, "build_info", bi, error_out)) return false;
-    require_str_field(*bi, "app_name", rep.build_info.app_name, error_out);
-    require_str_field(*bi, "app_version", rep.build_info.app_version, error_out);
-    require_str_field(*bi, "target", rep.build_info.target, error_out);
-    require_str_field(*bi, "compiler", rep.build_info.compiler, error_out);
-    require_str_field(*bi, "cxx_standard", rep.build_info.cxx_standard, error_out);
-    require_str_field(*bi, "isa_flags", rep.build_info.isa_flags, error_out);
-    require_str_field(*bi, "optimization_flags", rep.build_info.optimization_flags, error_out);
-    require_str_field(*bi, "workload_catalog_version", rep.build_info.workload_catalog_version, error_out);
-    require_str_field(*bi, "zstd_version", rep.build_info.zstd_version, error_out);
-    require_str_field(*bi, "shader_compiler", rep.build_info.shader_compiler, error_out);
-    require_str_field(*bi, "shader_flags", rep.build_info.shader_flags, error_out);
-    require_str_field(*bi, "shader_catalog_digest", rep.build_info.shader_catalog_digest, error_out);
+    const std::pair<const char*, std::string BuildInfo::*> required_build_fields[] = {
+        {"app_name", &BuildInfo::app_name},
+        {"app_version", &BuildInfo::app_version},
+        {"target", &BuildInfo::target},
+        {"compiler", &BuildInfo::compiler},
+        {"cxx_standard", &BuildInfo::cxx_standard},
+        {"isa_flags", &BuildInfo::isa_flags},
+        {"optimization_flags", &BuildInfo::optimization_flags},
+        {"workload_catalog_version", &BuildInfo::workload_catalog_version},
+        {"zstd_version", &BuildInfo::zstd_version},
+        {"shader_compiler", &BuildInfo::shader_compiler},
+        {"shader_flags", &BuildInfo::shader_flags},
+        {"shader_catalog_digest", &BuildInfo::shader_catalog_digest},
+    };
+    for (const auto& [key, member] : required_build_fields) {
+        if (!require_str_field(*bi, key, rep.build_info.*member, error_out)) return false;
+    }
     if (!parse_optional_str_field_strict(*bi, "libounce_version", rep.build_info.libounce_version, error_out)) return false;
     if (!parse_optional_str_field_strict(*bi, "ouncevk_version", rep.build_info.ouncevk_version, error_out)) return false;
 
