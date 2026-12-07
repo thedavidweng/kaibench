@@ -72,6 +72,76 @@ std::string skipped_storage_value(const bench::WorkloadResult& r) {
            ")";
 }
 
+
+std::size_t count_suite_results(const bench::BenchmarkReport* report, const char* suite) {
+    if (report == nullptr) {
+        return 0U;
+    }
+    return static_cast<std::size_t>(std::count_if(report->results.begin(),
+                                                  report->results.end(),
+                                                  [&](const bench::WorkloadResult& row) {
+                                                      return row.suite == suite;
+                                                  }));
+}
+
+void append_last_run_row(std::vector<InfoRow>& rows,
+                         const bench::BenchmarkReport& report,
+                         Str label,
+                         bool include_suite,
+                         bool include_profile = true) {
+    std::string value;
+    if (include_suite) {
+        value = report.suite + " \xC2\xB7 ";
+    }
+    if (include_profile) {
+        value += std::string(bench::run_profile_id(report.profile)) + " / ";
+    }
+    value += std::string(bench::run_status_id(report.status)) + " (" + report.run_id + ")";
+    rows.push_back(InfoRow{tr(label),
+                           value,
+                           report.status != bench::RunStatus::Completed,
+                           report.status == bench::RunStatus::Completed});
+}
+
+enum class ResultErrorFormat {
+    ReasonOnly,
+    CodeAndReason,
+};
+
+void append_noncompleted_result_row(std::vector<InfoRow>& rows,
+                                    const bench::WorkloadResult& result,
+                                    ResultErrorFormat error_format,
+                                    bool terse_cancelled = true) {
+    if (result.status == bench::SubtestStatus::SkippedInsufficientMemory) {
+        rows.push_back(InfoRow{result.display_name, skipped_memory_value(result), true, false});
+        return;
+    }
+    if (result.status == bench::SubtestStatus::SkippedInsufficientStorage) {
+        rows.push_back(InfoRow{result.display_name, skipped_storage_value(result), true, false});
+        return;
+    }
+    if (terse_cancelled && result.status == bench::SubtestStatus::Cancelled) {
+        rows.push_back(InfoRow{result.display_name, "CANCELLED", true, false});
+        return;
+    }
+
+    std::string value = std::string(bench::subtest_status_id(result.status));
+    if (result.error.has_value()) {
+        if (error_format == ResultErrorFormat::CodeAndReason && !result.error->code.empty()) {
+            value += " (" + result.error->code + ")";
+        }
+        if (!result.error->reason.empty()) {
+            value += ": " + result.error->reason;
+        }
+    }
+    rows.push_back(InfoRow{result.display_name, value, true, false});
+}
+
+void clamp_content_scroll(AppState& state, std::size_t row_count, std::size_t max_visible_rows) {
+    state.max_content_scroll = row_count > max_visible_rows ? (row_count - max_visible_rows) : 0U;
+    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+}
+
 const char* profile_label(bench::RunProfile profile) {
     return tr(profile == bench::RunProfile::Quick ? Str::ProfileQuick : Str::ProfileStandard);
 }
@@ -694,9 +764,7 @@ void draw_cpu_page(Canvas& canvas,
                    const platform::SystemProbeSnapshot& snap,
                    const bench::BenchmarkReport* latest_report) {
     const std::vector<InfoRow> rows = build_cpu_result_rows(snap, latest_report);
-    state.max_content_scroll =
-        rows.size() > kMaxVisibleCpuRows ? (rows.size() - kMaxVisibleCpuRows) : 0U;
-    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+    clamp_content_scroll(state, rows.size(), kMaxVisibleCpuRows);
 
     draw_page_title(canvas, tr(Str::CpuTitle), tr(Str::CpuSubtitle));
     draw_suite_profile_buttons(
@@ -711,9 +779,7 @@ void draw_memory_page(Canvas& canvas,
                       const platform::SystemProbeSnapshot& snap,
                       const bench::BenchmarkReport* latest_report) {
     const std::vector<InfoRow> rows = build_memory_result_rows(snap, latest_report);
-    state.max_content_scroll =
-        rows.size() > kMaxVisibleMemoryRows ? (rows.size() - kMaxVisibleMemoryRows) : 0U;
-    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+    clamp_content_scroll(state, rows.size(), kMaxVisibleMemoryRows);
 
     draw_page_title(canvas, tr(Str::MemoryTitle), tr(Str::MemorySubtitle));
     draw_suite_profile_buttons(
@@ -729,9 +795,7 @@ void draw_gpu_page(Canvas& canvas,
                    const platform::SystemProbeSnapshot& snap,
                    const bench::BenchmarkReport* latest_report) {
     const std::vector<InfoRow> rows = build_gpu_result_rows(snap, latest_report);
-    state.max_content_scroll =
-        rows.size() > kMaxVisibleCpuRows ? (rows.size() - kMaxVisibleCpuRows) : 0U;
-    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+    clamp_content_scroll(state, rows.size(), kMaxVisibleCpuRows);
 
     std::string timing_badge = "[unavailable]";
     if (snap.vulkan_available) {
@@ -755,9 +819,7 @@ void draw_storage_page(Canvas& canvas,
                        const bench::BenchmarkReport* latest_report) {
     using namespace palette;
     const std::vector<InfoRow> rows = build_storage_result_rows(snap, latest_report);
-    state.max_content_scroll =
-        rows.size() > kMaxVisibleCpuRows ? (rows.size() - kMaxVisibleCpuRows) : 0U;
-    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+    clamp_content_scroll(state, rows.size(), kMaxVisibleCpuRows);
 
     draw_page_title(canvas, tr(Str::PageStorage), tr(Str::StorageSubtitle));
     const bool q_foc = state.focus_zone == FocusZone::Content &&
@@ -785,9 +847,7 @@ void draw_system_info_page(Canvas& canvas,
     const std::size_t insert_pos = std::min<std::size_t>(3U, rows.size());
     rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(insert_pos),
                 InfoRow{tr(Str::RowDisplayScaling), disp_str, disp_warn, disp_ok});
-    state.max_content_scroll =
-        rows.size() > kMaxVisibleInfoRows ? (rows.size() - kMaxVisibleInfoRows) : 0U;
-    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+    clamp_content_scroll(state, rows.size(), kMaxVisibleInfoRows);
 
     const std::size_t first_row = rows.empty() ? 0U : (state.content_scroll + 1U);
     const std::size_t last_row = std::min(rows.size(), state.content_scroll + kMaxVisibleInfoRows);
@@ -806,9 +866,7 @@ void draw_stress_page(Canvas& canvas,
     state.thermal_sensor_available = sensor_ok;
 
     const std::vector<InfoRow> rows = build_stress_result_rows(snap, latest_report);
-    state.max_content_scroll =
-        rows.size() > kMaxVisibleCpuRows ? (rows.size() - kMaxVisibleCpuRows) : 0U;
-    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+    clamp_content_scroll(state, rows.size(), kMaxVisibleCpuRows);
 
     const std::string sub = state.cta_notice.empty() ? std::string(tr(Str::StressSubtitle))
                                                      : state.cta_notice;
@@ -1137,9 +1195,7 @@ void draw_host_profile_page(Canvas& canvas,
     const platform::HostProfile* profile =
         (report != nullptr && report->host_profile.has_value()) ? &*report->host_profile : nullptr;
     const std::vector<InfoRow> rows = host_profile_detail_rows(profile);
-    state.max_content_scroll =
-        rows.size() > kMaxVisibleCpuRows ? (rows.size() - kMaxVisibleCpuRows) : 0U;
-    state.content_scroll = std::min(state.content_scroll, state.max_content_scroll);
+    clamp_content_scroll(state, rows.size(), kMaxVisibleCpuRows);
 
     const std::string sub = state.cta_notice.empty() ? std::string(tr(Str::HostProfileSubtitle))
                                                      : state.cta_notice;
@@ -1283,6 +1339,175 @@ void draw_history_page(Canvas& canvas,
         draw_hline(canvas, kContentX, y + kInfoRowStep - 1, kContentW, kListRule);
     }
 }
+
+void draw_confirmation_actions(Canvas& canvas, bool start_focused) {
+    using namespace palette;
+    draw_button(canvas, 175, 266, 216, 34, tr(Str::HintBack), !start_focused, kTextPrimary);
+    draw_button(canvas, 401, 266, 217, 34, tr(Str::ConfirmStart), start_focused, kAccent);
+}
+
+void draw_confirmation_modal(Canvas& canvas,
+                             AppState& state,
+                             const platform::SystemProbeSnapshot& snap) {
+    using namespace palette;
+    state.max_content_scroll = 0U;
+    const auto& confirmation = *state.benchmark_confirmation;
+    if (bench::is_stress_suite_id(confirmation.suite)) {
+        const bool is_gpu = bench::is_gpu_stress_suite_id(confirmation.suite);
+        const std::uint32_t mins =
+            bench::stress_suite_preset_seconds(confirmation.suite) / 60U;
+        const bool sensor_ok = bench::is_thermal_sensor_valid(snap);
+        draw_page_title(
+            canvas,
+            tr(Str::ConfirmTitle),
+            tr(is_gpu ? Str::ConfirmSubStressGpu : Str::ConfirmSubStressCpu));
+        draw_text_clipped(canvas,
+                          kContentX,
+                          122,
+                          kContentW,
+                          tr_fmt(Str::ConfirmStressPresetLine, {std::to_string(mins)}),
+                          12,
+                          kAccent);
+        draw_text_clipped(canvas,
+                          kContentX,
+                          154,
+                          kContentW,
+                          tr(Str::ConfirmStressReadOnly),
+                          10,
+                          kTextPrimary);
+        const Str sensor_line = is_gpu ? Str::ConfirmStressGpuBlank
+                                       : (sensor_ok ? Str::ConfirmStressCpuMonitored
+                                                    : Str::ConfirmStressCpuUnmonitored);
+        draw_text_clipped(canvas,
+                          kContentX,
+                          177,
+                          kContentW,
+                          tr(sensor_line),
+                          10,
+                          (is_gpu || !sensor_ok) ? kWarning : kTextPrimary);
+        draw_text_clipped(canvas,
+                          kContentX,
+                          208,
+                          kContentW,
+                          tr(Str::ConfirmStressStopNote),
+                          10,
+                          kTextSecondary);
+        draw_confirmation_actions(canvas, confirmation.start_focused);
+        return;
+    }
+    if (const auto& options = confirmation.host_allocation; options) {
+        draw_page_title(canvas, tr(Str::ConfirmTitle), tr(Str::ConfirmSubHostMap));
+        draw_text_clipped(canvas, kContentX, 122, kContentW, tr(Str::HostMapLine1), 11, kTextPrimary);
+        draw_text_clipped(canvas, kContentX, 154, kContentW, tr(Str::HostMapLine2), 11, kTextPrimary);
+        const std::string ceiling = "(X) " + std::string(tr(Str::HostRowAllocationCeiling)) + "  " +
+            std::to_string(options->ceiling_bytes / (1024U * 1024U)) + " MiB";
+        const std::string alignment = "(Y) " + std::string(tr(Str::HostRowAlignment)) + "  " +
+            host_allocation_alignment_text(options->alignment_bytes);
+        draw_button(canvas, 175, kHostAllocationOptionsY, 216, 34, ceiling, false, kTextPrimary);
+        draw_button(canvas, 401, kHostAllocationOptionsY, 217, 34, alignment, false, kTextPrimary);
+        draw_confirmation_actions(canvas, confirmation.start_focused);
+        return;
+    }
+    if (confirmation.suite == "storage" || confirmation.suite == "storage_sweep") {
+        const std::uint64_t est_bytes =
+            bench::estimate_storage_write_bytes(confirmation.suite, confirmation.profile);
+        const std::string temp_dir = bench::default_storage_temp_directory();
+        draw_page_title(canvas,
+                        tr(Str::ConfirmTitle),
+                        tr(confirmation.suite == "storage_sweep" ? Str::ConfirmSubStorageSweep
+                                                                 : Str::ConfirmSubStorage));
+        draw_text_clipped(canvas,
+                          kContentX,
+                          122,
+                          kContentW,
+                          tr_fmt(Str::ConfirmStorageWriteVol,
+                                 {platform::format_bytes_mib(est_bytes)}),
+                          12,
+                          kAccent);
+        draw_text_clipped(canvas,
+                          kContentX,
+                          154,
+                          kContentW,
+                          tr_fmt(Str::ConfirmStoragePath, {temp_dir}),
+                          10,
+                          kTextPrimary);
+        draw_text_clipped(
+            canvas, kContentX, 177, kContentW, tr(Str::ConfirmStorageCleanup), 10, kTextPrimary);
+        draw_text_clipped(canvas,
+                          kContentX,
+                          208,
+                          kContentW,
+                          tr_fmt(Str::ConfirmStorageCache, {bench::default_storage_io_path()}),
+                          10,
+                          kTextSecondary);
+        draw_text_clipped(canvas,
+                          kContentX,
+                          240,
+                          kContentW,
+                          tr(confirmation.profile == bench::RunProfile::Quick
+                                 ? Str::ConfirmProfileQuick
+                                 : Str::ConfirmProfileStandard),
+                          9,
+                          kTextSecondary);
+        draw_confirmation_actions(canvas, confirmation.start_focused);
+        return;
+    }
+    draw_page_title(canvas, tr(Str::ConfirmTitle),
+                    tr(confirmation.suite == "full" ? Str::ConfirmSubFull : Str::ConfirmSubGpu));
+    draw_text_clipped(canvas, kContentX, 122, kContentW, tr(Str::ConfirmBlack), 13, kTextPrimary);
+    draw_text_clipped(canvas, kContentX, 154, kContentW, tr(Str::ConfirmExpected), 11, kTextPrimary);
+    draw_text_clipped(canvas, kContentX, 177, kContentW, tr(Str::ConfirmWait), 11, kTextPrimary);
+    draw_text_clipped(canvas, kContentX, 208, kContentW, tr(Str::ConfirmCancelNote), 11, kTextSecondary);
+    draw_text_clipped(canvas, kContentX, 240, kContentW,
+                      tr(confirmation.profile == bench::RunProfile::Quick ? Str::ConfirmProfileQuick
+                                                                          : Str::ConfirmProfileStandard),
+                      9, kTextSecondary);
+    draw_confirmation_actions(canvas, confirmation.start_focused);
+}
+
+void draw_gpu_handoff_notice(Canvas& canvas, AppState& state) {
+    using namespace palette;
+    state.max_content_scroll = 0U;
+    Str suite_name = Str::PageGpu;
+    if (state.active_run_suite == "full") {
+        suite_name = Str::SuitePerformance;
+    } else if (bench::is_stress_suite_id(state.active_run_suite)) {
+        suite_name = Str::PageStressTest;
+    }
+    draw_page_title(canvas,
+                    tr(Str::GpuHandoffTitle),
+                    tr_fmt(Str::RunningSuite, {tr(suite_name)}));
+
+    draw_tile(canvas, kContentX, 112, kContentW, 134);
+    canvas.fill_logical_circle(kContentX + 14, 134, 4, kAccent);
+    draw_text_clipped(
+        canvas, kContentX + 26, text_top(134, 10), kContentW - 38, tr(Str::GpuHandoffBody), 10, kTextPrimary);
+
+    const double clamped_s = std::clamp(state.gpu_handoff_notice->remaining_seconds, 0.0, 9.9);
+    char sec_buf[16];
+    std::snprintf(sec_buf, sizeof(sec_buf), "%.1f", clamped_s);
+
+    constexpr std::int32_t kBarX = kContentX + 14;
+    constexpr std::int32_t kBarW = kContentW - 28;
+    constexpr std::int32_t kBarY = 172;
+    constexpr std::int32_t kBarH = 6;
+    canvas.fill_logical_rect(kBarX, kBarY, kBarW, kBarH, kListRule);
+    const double ratio = std::clamp(clamped_s / 1.5, 0.0, 1.0);
+    const auto fill_w = static_cast<std::int32_t>(std::lround(ratio * static_cast<double>(kBarW)));
+    canvas.fill_logical_rect(kBarX, kBarY, fill_w, kBarH, kAccent);
+
+    draw_text_clipped(canvas,
+                      kContentX + 14,
+                      text_top(206, 10),
+                      kContentW - 28,
+                      tr_fmt(Str::GpuHandoffCountdown, {sec_buf}),
+                      10,
+                      kAccent);
+
+    draw_button(canvas, 175, 266, 216, 34, tr(Str::HintCancel), false, kTextPrimary);
+    draw_button(canvas, 401, 266, 217, 34, tr(Str::GpuHandoffStartNow), true, kAccent);
+}
+
 }  // namespace
 
 std::vector<InfoRow> build_host_profile_rows(const platform::HostProfile* profile) {
@@ -1347,6 +1572,7 @@ const bench::BenchmarkReport* find_current_host_report(
 std::vector<InfoRow> build_cpu_result_rows(const platform::SystemProbeSnapshot& snap,
                                            const bench::BenchmarkReport* report) {
     std::vector<InfoRow> rows;
+    rows.reserve(count_suite_results(report, "cpu") + 4U);
 
     if (report == nullptr) {
         rows.push_back(InfoRow{tr(Str::RowStatus), tr(Str::ValNotTestedSelect), false, false});
@@ -1370,13 +1596,7 @@ std::vector<InfoRow> build_cpu_result_rows(const platform::SystemProbeSnapshot& 
         return rows;
     }
 
-    rows.push_back(InfoRow{
-        tr(Str::RowLastRun),
-        std::string(bench::run_profile_id(report->profile)) + " / " +
-            bench::run_status_id(report->status) + " (" + report->run_id + ")",
-        report->status != bench::RunStatus::Completed,
-        report->status == bench::RunStatus::Completed,
-    });
+    append_last_run_row(rows, *report, Str::RowLastRun, false);
 
     for (const auto& r : report->results) {
         if (r.suite != "cpu") {
@@ -1394,16 +1614,8 @@ std::vector<InfoRow> build_cpu_result_rows(const platform::SystemProbeSnapshot& 
                 val += std::string(" [") + tr(Str::ValMigrated) + "]";
             }
             rows.push_back(InfoRow{r.display_name, val, r.affinity.migrated, !r.affinity.migrated});
-        } else if (r.status == bench::SubtestStatus::SkippedInsufficientMemory) {
-            rows.push_back(InfoRow{r.display_name, skipped_memory_value(r), true, false});
-        } else if (r.status == bench::SubtestStatus::Cancelled) {
-            rows.push_back(InfoRow{r.display_name, "CANCELLED", true, false});
         } else {
-            std::string val = std::string(bench::subtest_status_id(r.status));
-            if (r.error.has_value() && !r.error->reason.empty()) {
-                val += ": " + r.error->reason;
-            }
-            rows.push_back(InfoRow{r.display_name, val, true, false});
+            append_noncompleted_result_row(rows, r, ResultErrorFormat::ReasonOnly);
         }
     }
 
@@ -1413,18 +1625,10 @@ std::vector<InfoRow> build_cpu_result_rows(const platform::SystemProbeSnapshot& 
 std::vector<InfoRow> build_memory_result_rows(const platform::SystemProbeSnapshot& snap,
                                               const bench::BenchmarkReport* report) {
     std::vector<InfoRow> rows;
+    const std::size_t memory_result_count = count_suite_results(report, "memory");
+    rows.reserve(memory_result_count + 6U + (report == nullptr ? 0U : report->inferences.size()));
 
-    bool has_memory_results = false;
-    if (report != nullptr) {
-        for (const auto& r : report->results) {
-            if (r.suite == "memory") {
-                has_memory_results = true;
-                break;
-            }
-        }
-    }
-
-    if (!has_memory_results) {
+    if (memory_result_count == 0U) {
         rows.push_back(InfoRow{tr(Str::RowStatus), tr(Str::ValNotTestedSelect), false, false});
         rows.push_back(InfoRow{
             tr(Str::RowProcessMemory),
@@ -1450,13 +1654,7 @@ std::vector<InfoRow> build_memory_result_rows(const platform::SystemProbeSnapsho
         return rows;
     }
 
-    rows.push_back(InfoRow{
-        tr(Str::RowLastRun),
-        std::string(bench::run_profile_id(report->profile)) + " / " +
-            bench::run_status_id(report->status) + " (" + report->run_id + ")",
-        report->status != bench::RunStatus::Completed,
-        report->status == bench::RunStatus::Completed,
-    });
+    append_last_run_row(rows, *report, Str::RowLastRun, false);
 
     for (const auto& r : report->results) {
         if (r.suite != "memory") {
@@ -1479,16 +1677,8 @@ std::vector<InfoRow> build_memory_result_rows(const platform::SystemProbeSnapsho
                 val += " CV " + format_double_1(*r.metrics.cv_percent) + "%";
             }
             rows.push_back(InfoRow{r.display_name, val, false, true});
-        } else if (r.status == bench::SubtestStatus::SkippedInsufficientMemory) {
-            rows.push_back(InfoRow{r.display_name, skipped_memory_value(r), true, false});
-        } else if (r.status == bench::SubtestStatus::Cancelled) {
-            rows.push_back(InfoRow{r.display_name, "CANCELLED", true, false});
         } else {
-            std::string val = std::string(bench::subtest_status_id(r.status));
-            if (r.error.has_value() && !r.error->reason.empty()) {
-                val += ": " + r.error->reason;
-            }
-            rows.push_back(InfoRow{r.display_name, val, true, false});
+            append_noncompleted_result_row(rows, r, ResultErrorFormat::ReasonOnly);
         }
     }
 
@@ -1507,6 +1697,7 @@ std::vector<InfoRow> build_memory_result_rows(const platform::SystemProbeSnapsho
 std::vector<InfoRow> build_gpu_result_rows(const platform::SystemProbeSnapshot& snap,
                                            const bench::BenchmarkReport* report) {
     std::vector<InfoRow> rows;
+    rows.reserve(count_suite_results(report, "gpu") * 3U + 24U);
 
     if (snap.gpu_capabilities.has_value()) {
         const auto& caps = *snap.gpu_capabilities;
@@ -1616,17 +1807,7 @@ std::vector<InfoRow> build_gpu_result_rows(const platform::SystemProbeSnapshot& 
         false,
     });
 
-    bool has_gpu_results = false;
-    if (report != nullptr) {
-        for (const auto& r : report->results) {
-            if (r.suite == "gpu") {
-                has_gpu_results = true;
-                break;
-            }
-        }
-    }
-
-    if (!has_gpu_results) {
+    if (count_suite_results(report, "gpu") == 0U) {
         rows.push_back(InfoRow{
             tr(Str::RowBenchmarks),
             tr(Str::ValNotTestedSelect),
@@ -1637,13 +1818,7 @@ std::vector<InfoRow> build_gpu_result_rows(const platform::SystemProbeSnapshot& 
     }
 
     const auto capability_row_count = rows.size();
-    rows.push_back(InfoRow{
-        tr(Str::RowLastGpuRun),
-        std::string(bench::run_profile_id(report->profile)) + " / " +
-            bench::run_status_id(report->status) + " (" + report->run_id + ")",
-        report->status != bench::RunStatus::Completed,
-        report->status == bench::RunStatus::Completed,
-    });
+    append_last_run_row(rows, *report, Str::RowLastGpuRun, false);
 
     for (const auto& r : report->results) {
         if (r.suite != "gpu") {
@@ -1690,21 +1865,8 @@ std::vector<InfoRow> build_gpu_result_rows(const platform::SystemProbeSnapshot& 
                                        r.dataset_digest;
                 rows.push_back(InfoRow{tr_fmt(Str::RowMetaSuffix, {r.display_name}), meta_val, false, false});
             }
-        } else if (r.status == bench::SubtestStatus::SkippedInsufficientMemory) {
-            rows.push_back(InfoRow{r.display_name, skipped_memory_value(r), true, false});
-        } else if (r.status == bench::SubtestStatus::Cancelled) {
-            rows.push_back(InfoRow{r.display_name, "CANCELLED", true, false});
         } else {
-            std::string val = std::string(bench::subtest_status_id(r.status));
-            if (r.error.has_value()) {
-                if (!r.error->code.empty()) {
-                    val += " (" + r.error->code + ")";
-                }
-                if (!r.error->reason.empty()) {
-                    val += ": " + r.error->reason;
-                }
-            }
-            rows.push_back(InfoRow{r.display_name, val, true, false});
+            append_noncompleted_result_row(rows, r, ResultErrorFormat::CodeAndReason);
         }
     }
 
@@ -1962,6 +2124,7 @@ std::vector<InfoRow> build_comparison_rows(const report::ReportComparison& cmp) 
 std::vector<InfoRow> build_storage_result_rows(const platform::SystemProbeSnapshot& snap,
                                                 const bench::BenchmarkReport* report) {
     std::vector<InfoRow> rows;
+    rows.reserve(count_suite_results(report, "storage") + 6U);
     const std::string sd_val =
         (snap.sd_free_bytes.ok() && snap.sd_total_bytes.ok())
             ? tr_fmt(Str::ValSdVolume,
@@ -1969,17 +2132,7 @@ std::vector<InfoRow> build_storage_result_rows(const platform::SystemProbeSnapsh
                       platform::format_bytes_mib(*snap.sd_total_bytes.value)})
             : probe_text(snap.sd_free_bytes);
 
-    bool has_storage_results = false;
-    if (report != nullptr) {
-        for (const auto& r : report->results) {
-            if (r.suite == "storage") {
-                has_storage_results = true;
-                break;
-            }
-        }
-    }
-
-    if (!has_storage_results) {
+    if (count_suite_results(report, "storage") == 0U) {
         rows.push_back(InfoRow{tr(Str::RowStatus), tr(Str::ValNotTestedSelect), false, false});
         rows.push_back(InfoRow{tr(Str::RowSdVolume), sd_val, !snap.sd_free_bytes.ok(), snap.sd_free_bytes.ok()});
         rows.push_back(InfoRow{
@@ -1997,13 +2150,7 @@ std::vector<InfoRow> build_storage_result_rows(const platform::SystemProbeSnapsh
         return rows;
     }
 
-    rows.push_back(InfoRow{
-        tr(Str::RowLastRun),
-        report->suite + " \xC2\xB7 " + bench::run_profile_id(report->profile) + " / " +
-            bench::run_status_id(report->status) + " (" + report->run_id + ")",
-        report->status != bench::RunStatus::Completed,
-        report->status == bench::RunStatus::Completed,
-    });
+    append_last_run_row(rows, *report, Str::RowLastRun, true);
     rows.push_back(InfoRow{tr(Str::RowSdVolume), sd_val, !snap.sd_free_bytes.ok(), snap.sd_free_bytes.ok()});
     rows.push_back(InfoRow{
         tr(Str::RowIoPath),
@@ -2030,18 +2177,8 @@ std::vector<InfoRow> build_storage_result_rows(const platform::SystemProbeSnapsh
                 val += " CV " + format_double_1(*r.metrics.cv_percent) + "%";
             }
             rows.push_back(InfoRow{r.display_name, val, false, true});
-        } else if (r.status == bench::SubtestStatus::SkippedInsufficientStorage) {
-            rows.push_back(InfoRow{r.display_name, skipped_storage_value(r), true, false});
-        } else if (r.status == bench::SubtestStatus::SkippedInsufficientMemory) {
-            rows.push_back(InfoRow{r.display_name, skipped_memory_value(r), true, false});
-        } else if (r.status == bench::SubtestStatus::Cancelled) {
-            rows.push_back(InfoRow{r.display_name, "CANCELLED", true, false});
         } else {
-            std::string val = std::string(bench::subtest_status_id(r.status));
-            if (r.error.has_value() && !r.error->reason.empty()) {
-                val += ": " + r.error->reason;
-            }
-            rows.push_back(InfoRow{r.display_name, val, true, false});
+            append_noncompleted_result_row(rows, r, ResultErrorFormat::ReasonOnly);
         }
     }
     return rows;
@@ -2050,17 +2187,9 @@ std::vector<InfoRow> build_storage_result_rows(const platform::SystemProbeSnapsh
 std::vector<InfoRow> build_stress_result_rows(const platform::SystemProbeSnapshot& snap,
                                               const bench::BenchmarkReport* report) {
     std::vector<InfoRow> rows;
+    rows.reserve(count_suite_results(report, "stress") * 4U + 8U);
     const bool sensor_ok = bench::is_thermal_sensor_valid(snap);
-
-    bool has_stress_results = false;
-    if (report != nullptr) {
-        for (const auto& r : report->results) {
-            if (r.suite == "stress") {
-                has_stress_results = true;
-                break;
-            }
-        }
-    }
+    const bool has_stress_results = count_suite_results(report, "stress") > 0U;
 
     const auto push_live_sensor_rows = [&]() {
         rows.push_back(InfoRow{
@@ -2093,13 +2222,7 @@ std::vector<InfoRow> build_stress_result_rows(const platform::SystemProbeSnapsho
         return rows;
     }
 
-    rows.push_back(InfoRow{
-        tr(Str::RowLastRun),
-        report->suite + " \xC2\xB7 " + bench::run_status_id(report->status) + " (" +
-            report->run_id + ")",
-        report->status != bench::RunStatus::Completed,
-        report->status == bench::RunStatus::Completed,
-    });
+    append_last_run_row(rows, *report, Str::RowLastRun, true, false);
 
     for (const auto& r : report->results) {
         if (r.suite != "stress") {
@@ -2179,11 +2302,7 @@ std::vector<InfoRow> build_stress_result_rows(const platform::SystemProbeSnapsho
                 }
             }
         } else {
-            std::string val = std::string(bench::subtest_status_id(r.status));
-            if (r.error.has_value() && !r.error->reason.empty()) {
-                val += ": " + r.error->reason;
-            }
-            rows.push_back(InfoRow{r.display_name, val, true, false});
+            append_noncompleted_result_row(rows, r, ResultErrorFormat::ReasonOnly, false);
         }
     }
 
@@ -2211,172 +2330,12 @@ void render_app_frame(Canvas& canvas,
     draw_shell(canvas, state, snap);
 
     if (state.benchmark_confirmation) {
-        using namespace palette;
-        state.max_content_scroll = 0U;
-        const auto& confirmation = *state.benchmark_confirmation;
-        if (bench::is_stress_suite_id(confirmation.suite)) {
-            const bool is_gpu = bench::is_gpu_stress_suite_id(confirmation.suite);
-            const std::uint32_t mins =
-                bench::stress_suite_preset_seconds(confirmation.suite) / 60U;
-            const bool sensor_ok = bench::is_thermal_sensor_valid(snap);
-            draw_page_title(
-                canvas,
-                tr(Str::ConfirmTitle),
-                tr(is_gpu ? Str::ConfirmSubStressGpu : Str::ConfirmSubStressCpu));
-            draw_text_clipped(canvas,
-                              kContentX,
-                              122,
-                              kContentW,
-                              tr_fmt(Str::ConfirmStressPresetLine, {std::to_string(mins)}),
-                              12,
-                              kAccent);
-            draw_text_clipped(canvas,
-                              kContentX,
-                              154,
-                              kContentW,
-                              tr(Str::ConfirmStressReadOnly),
-                              10,
-                              kTextPrimary);
-            const Str sensor_line = is_gpu ? Str::ConfirmStressGpuBlank
-                                           : (sensor_ok ? Str::ConfirmStressCpuMonitored
-                                                        : Str::ConfirmStressCpuUnmonitored);
-            draw_text_clipped(canvas,
-                              kContentX,
-                              177,
-                              kContentW,
-                              tr(sensor_line),
-                              10,
-                              (is_gpu || !sensor_ok) ? kWarning : kTextPrimary);
-            draw_text_clipped(canvas,
-                              kContentX,
-                              208,
-                              kContentW,
-                              tr(Str::ConfirmStressStopNote),
-                              10,
-                              kTextSecondary);
-            draw_button(
-                canvas, 175, 266, 216, 34, tr(Str::HintBack), !confirmation.start_focused, kTextPrimary);
-            draw_button(
-                canvas, 401, 266, 217, 34, tr(Str::ConfirmStart), confirmation.start_focused, kAccent);
-            return;
-        }
-        if (const auto& options = confirmation.host_allocation; options) {
-            draw_page_title(canvas, tr(Str::ConfirmTitle), tr(Str::ConfirmSubHostMap));
-            draw_text_clipped(canvas, kContentX, 122, kContentW, tr(Str::HostMapLine1), 11, kTextPrimary);
-            draw_text_clipped(canvas, kContentX, 154, kContentW, tr(Str::HostMapLine2), 11, kTextPrimary);
-            const std::string ceiling = "(X) " + std::string(tr(Str::HostRowAllocationCeiling)) + "  " +
-                std::to_string(options->ceiling_bytes / (1024U * 1024U)) + " MiB";
-            const std::string alignment = "(Y) " + std::string(tr(Str::HostRowAlignment)) + "  " +
-                host_allocation_alignment_text(options->alignment_bytes);
-            draw_button(canvas, 175, kHostAllocationOptionsY, 216, 34, ceiling, false, kTextPrimary);
-            draw_button(canvas, 401, kHostAllocationOptionsY, 217, 34, alignment, false, kTextPrimary);
-            draw_button(canvas, 175, 266, 216, 34, tr(Str::HintBack), !confirmation.start_focused, kTextPrimary);
-            draw_button(canvas, 401, 266, 217, 34, tr(Str::ConfirmStart), confirmation.start_focused, kAccent);
-            return;
-        }
-        if (confirmation.suite == "storage" || confirmation.suite == "storage_sweep") {
-            const std::uint64_t est_bytes =
-                bench::estimate_storage_write_bytes(confirmation.suite, confirmation.profile);
-            const std::string temp_dir = bench::default_storage_temp_directory();
-            draw_page_title(canvas,
-                            tr(Str::ConfirmTitle),
-                            tr(confirmation.suite == "storage_sweep" ? Str::ConfirmSubStorageSweep
-                                                                     : Str::ConfirmSubStorage));
-            draw_text_clipped(canvas,
-                              kContentX,
-                              122,
-                              kContentW,
-                              tr_fmt(Str::ConfirmStorageWriteVol,
-                                     {platform::format_bytes_mib(est_bytes)}),
-                              12,
-                              kAccent);
-            draw_text_clipped(canvas,
-                              kContentX,
-                              154,
-                              kContentW,
-                              tr_fmt(Str::ConfirmStoragePath, {temp_dir}),
-                              10,
-                              kTextPrimary);
-            draw_text_clipped(
-                canvas, kContentX, 177, kContentW, tr(Str::ConfirmStorageCleanup), 10, kTextPrimary);
-            draw_text_clipped(canvas,
-                              kContentX,
-                              208,
-                              kContentW,
-                              tr_fmt(Str::ConfirmStorageCache, {bench::default_storage_io_path()}),
-                              10,
-                              kTextSecondary);
-            draw_text_clipped(canvas,
-                              kContentX,
-                              240,
-                              kContentW,
-                              tr(confirmation.profile == bench::RunProfile::Quick
-                                     ? Str::ConfirmProfileQuick
-                                     : Str::ConfirmProfileStandard),
-                              9,
-                              kTextSecondary);
-            draw_button(
-                canvas, 175, 266, 216, 34, tr(Str::HintBack), !confirmation.start_focused, kTextPrimary);
-            draw_button(
-                canvas, 401, 266, 217, 34, tr(Str::ConfirmStart), confirmation.start_focused, kAccent);
-            return;
-        }
-        draw_page_title(canvas, tr(Str::ConfirmTitle),
-                        tr(confirmation.suite == "full" ? Str::ConfirmSubFull : Str::ConfirmSubGpu));
-        draw_text_clipped(canvas, kContentX, 122, kContentW, tr(Str::ConfirmBlack), 13, kTextPrimary);
-        draw_text_clipped(canvas, kContentX, 154, kContentW, tr(Str::ConfirmExpected), 11, kTextPrimary);
-        draw_text_clipped(canvas, kContentX, 177, kContentW, tr(Str::ConfirmWait), 11, kTextPrimary);
-        draw_text_clipped(canvas, kContentX, 208, kContentW, tr(Str::ConfirmCancelNote), 11, kTextSecondary);
-        draw_text_clipped(canvas, kContentX, 240, kContentW,
-                          tr(confirmation.profile == bench::RunProfile::Quick ? Str::ConfirmProfileQuick
-                                                                              : Str::ConfirmProfileStandard),
-                          9, kTextSecondary);
-        draw_button(canvas, 175, 266, 216, 34, tr(Str::HintBack), !confirmation.start_focused, kTextPrimary);
-        draw_button(canvas, 401, 266, 217, 34, tr(Str::ConfirmStart), confirmation.start_focused, kAccent);
+        draw_confirmation_modal(canvas, state, snap);
         return;
     }
 
     if (state.gpu_handoff_notice.has_value()) {
-        using namespace palette;
-        state.max_content_scroll = 0U;
-        Str suite_name = Str::PageGpu;
-        if (state.active_run_suite == "full") {
-            suite_name = Str::SuitePerformance;
-        } else if (bench::is_stress_suite_id(state.active_run_suite)) {
-            suite_name = Str::PageStressTest;
-        }
-        draw_page_title(canvas,
-                        tr(Str::GpuHandoffTitle),
-                        tr_fmt(Str::RunningSuite, {tr(suite_name)}));
-
-        draw_tile(canvas, kContentX, 112, kContentW, 134);
-        canvas.fill_logical_circle(kContentX + 14, 134, 4, kAccent);
-        draw_text_clipped(
-            canvas, kContentX + 26, text_top(134, 10), kContentW - 38, tr(Str::GpuHandoffBody), 10, kTextPrimary);
-
-        const double clamped_s = std::clamp(state.gpu_handoff_notice->remaining_seconds, 0.0, 9.9);
-        char sec_buf[16];
-        std::snprintf(sec_buf, sizeof(sec_buf), "%.1f", clamped_s);
-
-        constexpr std::int32_t kBarX = kContentX + 14;
-        constexpr std::int32_t kBarW = kContentW - 28;
-        constexpr std::int32_t kBarY = 172;
-        constexpr std::int32_t kBarH = 6;
-        canvas.fill_logical_rect(kBarX, kBarY, kBarW, kBarH, kListRule);
-        const double ratio = std::clamp(clamped_s / 1.5, 0.0, 1.0);
-        const auto fill_w = static_cast<std::int32_t>(std::lround(ratio * static_cast<double>(kBarW)));
-        canvas.fill_logical_rect(kBarX, kBarY, fill_w, kBarH, kAccent);
-
-        draw_text_clipped(canvas,
-                          kContentX + 14,
-                          text_top(206, 10),
-                          kContentW - 28,
-                          tr_fmt(Str::GpuHandoffCountdown, {sec_buf}),
-                          10,
-                          kAccent);
-
-        draw_button(canvas, 175, 266, 216, 34, tr(Str::HintCancel), false, kTextPrimary);
-        draw_button(canvas, 401, 266, 217, 34, tr(Str::GpuHandoffStartNow), true, kAccent);
+        draw_gpu_handoff_notice(canvas, state);
         return;
     }
 
