@@ -482,7 +482,7 @@ KB_TEST(stress_ui_enforces_sensor_gate_preset_cycling_and_opt_in_confirmation) {
     KB_EXPECT_FALSE(st.benchmark_confirmation.has_value());
     KB_EXPECT_FALSE(st.pending_run_request.has_value());
     KB_EXPECT_TRUE(st.cta_notice.find("GPU") != std::string::npos);
-    KB_EXPECT_TRUE(st.cta_notice.find("disabled_pending_live_display_lifecycle") != std::string::npos);
+    KB_EXPECT_TRUE(st.cta_notice.find("disabled_pending_live_display_lifecycle") == std::string::npos);
 }
 
 PlatformHooks make_bounded_cpu_stress_hooks(
