@@ -29,7 +29,7 @@ For local real-report replay, run the visual test with `KAIBENCH_REPLAY_REPORT_D
 
 Generated via `KAIBENCH_DUMP_SCREENSHOTS_DIR=... ./build-host/kaibench_visual_parity_tests` and indexed in [`screenshots/manifest.json`](screenshots/manifest.json) for CI freshness verification (`python3 scripts/verify-ci.py`). Host captures use embedded Noto Sans subsets. Localized Han and Hangul samples also set `KAIBENCH_HOST_CJK_FONT` to a pan-CJK face:
 
-The current renderer also captures a **Before you start** screen at `1280×720` and `1920×1080`, with Back and Start focus states and the GPU-only variant (`16`–`18`). It explains the black screen, asks the user not to power off/restart, and describes B cancellation. Host tests drive real controller/touch state transitions; console confirmation still needs a new hardware run. Existing committed captures below predate this confirmation screen and the CTA rename.
+The current renderer also captures a **Before you start** screen at `1280×720` and `1920×1080`, with Back and Start focus states and the GPU-only variant (`16`–`18`). It explains the black screen, asks the user not to power off/restart, and describes B cancellation. Host tests drive real controller/touch state transitions; console confirmation still needs a new hardware run. Existing committed captures below predate this confirmation screen and the CTA rename. They also predate the plain-language copy on the progress, GPU and History screens; regenerate them with the command above.
 
 | Capture | State Covered | Key Findings |
 |---|---|---|

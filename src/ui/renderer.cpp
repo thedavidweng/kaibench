@@ -173,7 +173,7 @@ std::string format_vulkan_summary(const platform::SystemProbeSnapshot& snap) {
     if (!snap.vulkan_available) {
         return tr_fmt(Str::ValVkUnavailable, {std::to_string(snap.vk_init_result)});
     }
-    std::string s = snap.vk_device_name.empty() ? "Vulkan GPU" : snap.vk_device_name;
+    std::string s = snap.vk_device_name.empty() ? std::string(tr(Str::ValUnknownGpu)) : snap.vk_device_name;
     char ver[32];
     std::snprintf(ver,
                   sizeof(ver),
@@ -1706,7 +1706,7 @@ std::vector<InfoRow> build_gpu_result_rows(const platform::SystemProbeSnapshot& 
             rows.push_back(InfoRow{tr(Str::RowVulkanStatus), msg, true, false});
             rows.push_back(InfoRow{tr(Str::RowComputeTiming), tr(Str::ValTimingNoDevice), true, false});
         } else {
-            std::string dev = caps.device_name.empty() ? "Unknown GPU" : caps.device_name;
+            std::string dev = caps.device_name.empty() ? std::string(tr(Str::ValUnknownGpu)) : caps.device_name;
             dev += " (" + std::string(gpu::vulkan_device_type_label(caps.device_type)) +
                    ", VK " + gpu::format_vk_api_version(caps.device_api_version) + ")";
             rows.push_back(InfoRow{tr(Str::RowVulkanDevice), dev, false, true});
