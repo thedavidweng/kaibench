@@ -173,7 +173,7 @@ std::string format_vulkan_summary(const platform::SystemProbeSnapshot& snap) {
     if (!snap.vulkan_available) {
         return tr_fmt(Str::ValVkUnavailable, {std::to_string(snap.vk_init_result)});
     }
-    std::string s = snap.vk_device_name.empty() ? "OunceVK active" : snap.vk_device_name;
+    std::string s = snap.vk_device_name.empty() ? std::string(tr(Str::ValUnknownGpu)) : snap.vk_device_name;
     char ver[32];
     std::snprintf(ver,
                   sizeof(ver),
@@ -566,13 +566,10 @@ void draw_progress_view(Canvas& canvas,
     const auto fill_w = static_cast<std::int32_t>((static_cast<std::int64_t>(kBarW) * pct) / 100);
     canvas.fill_logical_rect(kBarX, kBarY, fill_w, kBarH, indicator);
 
-    draw_text_clipped(canvas,
-                      kContentX + 12,
-                      212,
-                      kContentW - 24,
-                      tr(prog.cancel_requested ? Str::ProgressCancelRequested : Str::ProgressBounded),
-                      9,
-                      kTextFaint);
+    if (prog.cancel_requested) {
+        draw_text_clipped(canvas, kContentX + 12, 212, kContentW - 24, tr(Str::ProgressCancelRequested), 9,
+                          kTextFaint);
+    }
 
     draw_button(canvas,
                 kContentX,
@@ -805,15 +802,7 @@ void draw_gpu_page(Canvas& canvas,
     const std::vector<InfoRow> rows = build_gpu_result_rows(snap, latest_report);
     clamp_content_scroll(state, rows.size(), kMaxVisibleCpuRows);
 
-    std::string timing_badge = "[unavailable]";
-    if (snap.vulkan_available) {
-        if (snap.gpu_capabilities.has_value()) {
-            timing_badge = "[" + snap.gpu_capabilities->recommended_timing_method + "]";
-        } else {
-            timing_badge = "[wall_clock_fence]";
-        }
-    }
-    draw_page_title(canvas, tr(Str::GpuTitle), tr_fmt(Str::GpuSubtitle, {timing_badge}));
+    draw_page_title(canvas, tr(Str::GpuTitle), tr(Str::GpuSubtitle));
     draw_suite_profile_buttons(
         canvas,
         state.focus_zone == FocusZone::Content && state.gpu_focus == GpuFocusItem::RunQuick,
@@ -1717,7 +1706,7 @@ std::vector<InfoRow> build_gpu_result_rows(const platform::SystemProbeSnapshot& 
             rows.push_back(InfoRow{tr(Str::RowVulkanStatus), msg, true, false});
             rows.push_back(InfoRow{tr(Str::RowComputeTiming), tr(Str::ValTimingNoDevice), true, false});
         } else {
-            std::string dev = caps.device_name.empty() ? "OunceVK Device" : caps.device_name;
+            std::string dev = caps.device_name.empty() ? std::string(tr(Str::ValUnknownGpu)) : caps.device_name;
             dev += " (" + std::string(gpu::vulkan_device_type_label(caps.device_type)) +
                    ", VK " + gpu::format_vk_api_version(caps.device_api_version) + ")";
             rows.push_back(InfoRow{tr(Str::RowVulkanDevice), dev, false, true});
