@@ -10,7 +10,7 @@
 
 ## Side-by-Side Comparison (`1280×720` Overview vs. `design/overview.png`)
 
-The table and committed captures below record the earlier layout. The current host-comparison revision preserves the shell and three-card geometry, but replaces score placeholders with unit-labeled ALU/FP32 medians, adds the current host Program ID, splits the action row into Run (`300×39`) and Compare (`133×39`), and adds Y comparison navigation. History and comparison use two-line rows so host IDs and metric values are not squeezed into the old value column. GPU results precede device capabilities. Do not treat the old images as captures of these changes.
+The table and committed captures below record the current host render. The current host-comparison revision preserves the shell and three-card geometry, but replaces score placeholders with unit-labeled ALU/FP32 medians, adds the current host Program ID, splits the action row into Run (`300×39`) and Compare (`133×39`), and adds Y comparison navigation. History and comparison use two-line rows so host IDs and metric values are not squeezed into the old value column. GPU results precede device capabilities.
 
 For local real-report replay, run the visual test with `KAIBENCH_REPLAY_REPORT_DIR` pointing to a directory containing at least two saved reports and `KAIBENCH_DUMP_SCREENSHOTS_DIR` pointing to an output directory. Captures `19`–`23` cover Overview, History, comparison, conditions and GPU results at both 720p and 1080p. This replays existing data through controller navigation and the production renderer, not new console measurements.
 
@@ -27,9 +27,9 @@ For local real-report replay, run the visual test with `KAIBENCH_REPLAY_REPORT_D
 
 ## Captured States & Findings
 
-Generated via `KAIBENCH_DUMP_SCREENSHOTS_DIR=... ./build-host/kaibench_visual_parity_tests` and indexed in [`screenshots/manifest.json`](screenshots/manifest.json) for CI freshness verification (`python3 scripts/verify-ci.py`). Host captures use embedded Noto Sans subsets. Localized Han and Hangul samples also set `KAIBENCH_HOST_CJK_FONT` to a pan-CJK face:
+Generated via `KAIBENCH_DUMP_SCREENSHOTS_DIR=... ./build-host/kaibench_visual_parity_tests` and indexed in [`screenshots/manifest.json`](screenshots/manifest.json) for CI freshness verification (`python3 scripts/verify-ci.py`). Host captures use embedded Noto Sans subsets. Localized Han and Hangul samples also set `KAIBENCH_HOST_CJK_FONT` to a pan-CJK face. To refresh the indexed captures, dump PPM files to a temporary directory, convert each indexed capture with `convert input.ppm output.png`, copy `01_overview_idle_1280x720.png` over `design/overview.png`, update the manifest input and file hashes with the same algorithm as `scripts/verify-ci.py`, then run `python3 scripts/verify-ci.py`:
 
-The current renderer also captures a **Before you start** screen at `1280×720` and `1920×1080`, with Back and Start focus states and the GPU-only variant (`16`–`18`). It explains the black screen, asks the user not to power off/restart, and describes B cancellation. Host tests drive real controller/touch state transitions; console confirmation still needs a new hardware run. Existing committed captures below predate this confirmation screen and the CTA rename. They also predate the plain-language copy on the progress, GPU and History screens; regenerate them with the command above.
+The current renderer also captures a **Before you start** screen at `1280×720` and `1920×1080`, with Back and Start focus states and the GPU-only variant (`16`–`18`). It explains the black screen, asks the user not to power off/restart, and describes B cancellation. Host tests drive real controller/touch state transitions; console confirmation still needs a new hardware run. Captures `16`–`18` are produced by the host test but are not part of the committed index. The committed captures below include the current plain-language copy.
 
 | Capture | State Covered | Key Findings |
 |---|---|---|

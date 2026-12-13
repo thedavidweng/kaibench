@@ -1,130 +1,130 @@
 {
   "schema_version": "1.0",
   "font_backend": "freetype (host: embedded Noto Sans subsets)",
-  "renderer_inputs_sha256": "268c7896aa7bb46bb53bc16553175c9dca00c1189350f4be661ebc960c5ff26c",
+  "renderer_inputs_sha256": "34d571b61d224030c4172bfae337122c2a077107aab1f8e52c0ff3e92049eb9e",
   "screenshots": {
     "01_overview_idle_1280x720.png": {
-      "sha256": "69dcce557c9aa50f387eed2d13550b5720cca4dbd19a26f7f3f46b803f76d372",
+      "sha256": "b0d57c8aca988ec40e5e3edb72d43ba6f768c7255d0368ea9ef68d35e8126470",
       "width": 1280,
       "height": 720
     },
     "02_overview_docked_1920x1080.png": {
-      "sha256": "06136eba658864fb3130a22d1382d880379111861e03e7f3dc591ff7419d2d34",
+      "sha256": "17dd8ba5e5c8e102fcdabd4d95c968362f06d7ecc39d2115a885285f2e6f2018",
       "width": 1920,
       "height": 1080
     },
     "03_overview_measured_sidebar_focus.png": {
-      "sha256": "7d585fcd38fa45e5173e469dd441f2c54bd8908212b31a2af2ab71cc34d679b0",
+      "sha256": "f2d8fdda79a15b8eef2eff7b4fd106247f320a99202b901c923cda6d3be5e9d9",
       "width": 1280,
       "height": 720
     },
     "04_progress_running.png": {
-      "sha256": "fcf9756fcf0c464532262dc12c6ae0d228d229c33e00d7bfee1e0c247ff448af",
+      "sha256": "77019bb3ef6152955db7d780d95630464819f4454e98b9c98c62b1a06ccfcfe0",
       "width": 1280,
       "height": 720
     },
     "05_progress_cancelling.png": {
-      "sha256": "ae0a0c4bbd467485b2b64804226ac01bc16f8215e65889b743b0fec1ceb03d79",
+      "sha256": "2cf2c87dd5a855eace46b6ff3a28a2d12a5adcb9bfd28dbb06daaeec155991d5",
       "width": 1280,
       "height": 720
     },
     "06_cpu_detail.png": {
-      "sha256": "d7a79170928332aefe1718f7c99486f31f22cd03eecc1579dd99339dd2f6285a",
+      "sha256": "b57fb7f230de7009bf1bafaa75613a2f92929193b2ea72c6bb9459f733cc88c0",
       "width": 1280,
       "height": 720
     },
     "07_memory_detail_chart.png": {
-      "sha256": "4f9fb3de3880c99ac994c0e264ef474e6056cd980d798d78e4397d137d95698b",
+      "sha256": "7df55e74b4bb85748b7683aec10cbd943c9f8714425a773fb47b1aa1d84ed15f",
       "width": 1280,
       "height": 720
     },
     "08_gpu_detail_vulkan.png": {
-      "sha256": "bdd734e46fd650545db9c4fa56054e907caf9a1c1effb7cd2fcc1e700965a422",
+      "sha256": "a6120d53304edc7707929fb21c0ade3086c84097e51893642e39883ea714878a",
       "width": 1280,
       "height": 720
     },
     "09_gpu_detail_unavailable.png": {
-      "sha256": "5c83914bfc65a5ef429367bb773a94d9ba25db2a47eedf323717f6cd122be748",
+      "sha256": "f84b2f0175dbacebc5c638b502946d958325459f7fab1cf95191bb1a822228de",
       "width": 1280,
       "height": 720
     },
     "10_storage_planned.png": {
-      "sha256": "e7e57a76c06c9725b81379abb487b79d8ea03beb3d7d3acc5c9321d0c3e08ac7",
+      "sha256": "9ad608ac37d859a42ee9add697ce8a7e2938966ecf0a324999ab990af352a29d",
       "width": 1280,
       "height": 720
     },
     "11_stress_test_planned.png": {
-      "sha256": "4c0dbf1b2157cfa696a0e19805949286d2498e8e911344cffd13ceb00a56b512",
+      "sha256": "2ca69220859cd24fb9279794a4570eaff03a5cf27dcaef11d9646d40e932926b",
       "width": 1280,
       "height": 720
     },
     "12_system_info.png": {
-      "sha256": "4dc3053fc6560af12e48aa52cbee2c6d8be1b2211c37ba8e6bfbcb6d167db681",
+      "sha256": "1456cdc286c1ae523a2c47742397494b7e693937907db774a85e0aa39c4c022e",
       "width": 1280,
       "height": 720
     },
     "13_history_list.png": {
-      "sha256": "da1eb03fb00d1422be485867f4fc4b3d0cb8a06e218976154beca9a8d68aa6af",
+      "sha256": "d994b54006ed626496b25bd8073078e819a707b93d08846915079ece8d06e537",
       "width": 1280,
       "height": 720
     },
     "14_history_compare.png": {
-      "sha256": "1aa6445faead76329b4b0a9a33fcf55eba7e7eb2fff55a307389a72901d3a66d",
+      "sha256": "29a05a9ed0bca513012c380c17977248cf9219886bb9090e16dcd27dbd648bcb",
       "width": 1280,
       "height": 720
     },
     "15_edge_long_clipping.png": {
-      "sha256": "4cd3d62d05522243d6610029e9d37448a3a51df5e3c3161fbd3f9bae1f3af062",
+      "sha256": "2ac3a86f878d42f4f3b94a55f751aecbcb7ec8d967781dda5f5f4cf8019cf54b",
       "width": 1280,
       "height": 720
     },
     "24_host_profile.png": {
-      "sha256": "67a0540382bcd24a91c59ce5e567b01b0676ad17cb8b55e4907c61b3dd688690",
+      "sha256": "db19f58feab4a7600253819cf3f6612fe2cbcc64d1292be2b8ec6ea4d20d229d",
       "width": 1280,
       "height": 720
     },
     "25_host_profile_detail.png": {
-      "sha256": "edc3d49864705b307b354f2a855ed606717f564f2385a11cc24b991a092dfffd",
+      "sha256": "49040fcee8a8c98fe79684938f8c7deec1f8a35f0a48e3e079ee9e15fff91ba6",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_zh-Hans_1_overview.png": {
-      "sha256": "a30e8a3e1104b8890f07a7bf6bf74c4c26644166573d573d365a7271c6fbd005",
+      "sha256": "37f2c5889c262d19d1ffdb513d056ad8aa8a237dc62fceaa08066bd648b8d9d0",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_th_2_cpu.png": {
-      "sha256": "026ffaba059e792514bc36b4931c8359ebe59a90102d816ed5f60ce6c0f3f379",
+      "sha256": "00353936d3ea35ef3efe3397a1b5f8d7f1b5a49984ac36bee47c1f6ae655ae25",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_de_14_compare.png": {
-      "sha256": "0f27869784ef34d67a50281cf05004a591735f62725afbee42f4404535daa060",
+      "sha256": "b9d204714c05f2b0e45760f5a2b40a9b8e936bbe6c6fcd67c8d9437cdc364982",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_ru_15_history_clear.png": {
-      "sha256": "b5765b710996da65d2c3711f4c628a92c3479775ad438b63effc11baf6357586",
+      "sha256": "b47124212090fc4f60a98713ddd9bb5e8b094672f3ef9d42aa86ec6e9daa3d2c",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_ja_16_confirm.png": {
-      "sha256": "b44c3b66bb59059d570ee0e8ff59948e5e5f231b9a2418855b58333308c399d7",
+      "sha256": "ac73b5862339e896bdfc6a9a21c0b5673a47d3278b3ff2338552cb481d8747f5",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_zh-Hans_21_host_profile.png": {
-      "sha256": "cd00f97b31da61b8f1507700cba3ef58c093dff09ae70396d4c86ceaebd1c1d1",
+      "sha256": "ad1d43cfc23635d166889e5ffeeb5b208159afed9ef95b14de56638e92dad7e0",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_en_22_host_allocation_confirm.png": {
-      "sha256": "b7298a800b84e76f4d82bc6e991a8c2a1693c81f063bae18f1a4947639864881",
+      "sha256": "5a9abed1223ec04df094275a58f90b8537c9b9065c475074d1970eb4d5dd5e5e",
       "width": 1280,
       "height": 720
     },
     "i18n/i18n_zh-Hans_22_host_allocation_confirm.png": {
-      "sha256": "1406b85be28ab1f8a5d6dee85b99640d5cb68542dc7a3d2b7be60ebd9eb14cd7",
+      "sha256": "e194262189240c3c1c63d7fac9fb3fd31109a17082b719b8fa3205709c609752",
       "width": 1280,
       "height": 720
     }
