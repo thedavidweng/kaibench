@@ -770,14 +770,33 @@ KB_TEST(runner_uses_committed_allocator_free_space_and_rechecks_before_each_step
     }
 }
 
+KB_TEST(default_allocation_probe_requests_two_mib_with_64_kib_alignment) {
+    AllocationProbeConfig config{};
+    config.cap_bytes = 2ULL * kMiB;
+    config.observe_budget = [] { return AllocationBudget{256ULL * kMiB}; };
+    int fake_block = 0;
+    config.allocate = [&](std::uint64_t bytes, std::uint64_t alignment) {
+        KB_EXPECT_EQ(bytes, 2ULL * kMiB);
+        KB_EXPECT_EQ(alignment, 64ULL * 1024ULL);
+        return AllocationBlock{true, &fake_block, 0U};
+    };
+    config.release = [](void*, std::uint64_t) {};
+    config.verify = [](void*, std::uint64_t) { return PageCheck::Ok; };
+    const auto cap = run_bounded_allocation_probe(config);
+    KB_EXPECT_EQ(cap.status, AllocationCapabilityStatus::Ok);
+    KB_EXPECT_EQ(cap.largest_verified_bytes, std::make_optional(config.cap_bytes));
+}
+
 KB_TEST(large_alignment_uses_the_allocator_pool_and_partial_verification_survives_cancel) {
     AllocationProbeConfig config{};
-    KB_EXPECT_EQ(config.alignment_bytes, 64ULL * 1024ULL);
     config.alignment_bytes = kHostAllocationLargeAlignment;
     config.observe_budget = [] { return AllocationBudget{2ULL << 30U, 12ULL * kMiB}; };
     int fake_block = 0;
     int releases = 0;
-    config.allocate = [&](std::uint64_t, std::uint64_t) { return AllocationBlock{true, &fake_block, 0U}; };
+    config.allocate = [&](std::uint64_t, std::uint64_t alignment) {
+        KB_EXPECT_EQ(alignment, 2ULL * kMiB);
+        return AllocationBlock{true, &fake_block, 0U};
+    };
     config.release = [&](void*, std::uint64_t) { ++releases; };
     config.verify = [](void*, std::uint64_t) { return PageCheck::Ok; };
     auto cap = run_bounded_allocation_probe(config);
