@@ -31,9 +31,7 @@ zizmor --no-online-audits .github/workflows
 
 [tasks.conventions]
 run = '''
-for f in CLAUDE.md GEMINI.md .cursorrules .windsurfrules .clinerules CONTEXT.md; do
-  if [ -e "$f" ]; then echo "forbidden agent or legacy doc file: $f (use AGENTS.md)"; exit 1; fi
-done
+python3 scripts/check-index.py
 files=$(find src -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) 2>/dev/null)
 if [ -n "$files" ]; then
   total=$(cat $files | grep -cv '^[[:space:]]*$' || true)

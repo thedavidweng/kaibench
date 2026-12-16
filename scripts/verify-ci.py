@@ -420,7 +420,10 @@ def verify_provenance() -> None:
         raise ValueError("provenance/release-status.json writable_data_dir must be sdmc:/config/kaibench/")
     if status.get("host_cross_build", {}).get("nro_path") != "build-ns2/kaibench.nro":
         raise ValueError("provenance/release-status.json host_cross_build.nro_path must be build-ns2/kaibench.nro")
-    if status.get("hardware_verified") is not False and status.get("overall_status") == "pending_console_access":
+    verified = status.get("hardware_verified")
+    if not isinstance(verified, bool):
+        raise ValueError("release-status.json hardware_verified must be boolean")
+    if verified and status.get("overall_status") == "pending_console_access":
         raise ValueError("Inconsistent release-status.json: pending_console_access cannot set hardware_verified=true")
 
     gates = status.get("verification_gates", {})
@@ -430,8 +433,27 @@ def verify_provenance() -> None:
     ):
         if hw_gate not in gates:
             raise ValueError(f"release-status.json missing hardware gate: {hw_gate}")
-        if not status.get("hardware_verified") and gates[hw_gate].get("status") != "pending_console_access":
-            raise ValueError(f"Hardware gate {hw_gate} must remain pending_console_access until hardware verified")
+        expected_status = "passed" if verified else "pending_console_access"
+        if gates[hw_gate].get("status") != expected_status:
+            raise ValueError(f"Hardware gate {hw_gate} must be {expected_status} for hardware_verified={verified}")
+
+    native = gates["hardware_ns2_native_3x_standard"]
+    runs = native.get("required_runs")
+    if not isinstance(runs, int) or runs < 3 or native.get("requires_validated_vulkan") is not True:
+        raise ValueError("NS2 native qualification requires at least three Standard runs and validated Vulkan")
+
+    fixtures = status.get("synthetic_fixtures")
+    if not isinstance(fixtures, list) or any(
+        not isinstance(entry, dict) or entry.get("is_real_hardware") is not False for entry in fixtures
+    ):
+        raise ValueError("Every synthetic fixture must explicitly set is_real_hardware=false")
+    catalog = {entry.get("path"): entry.get("context") for entry in fixtures}
+    expected = {
+        path.relative_to(ROOT).as_posix(): json.loads(path.read_text(encoding="utf-8"))["launch_context"]["kind"]
+        for path in (ROOT / "docs/verification/fixtures").glob("*.json")
+    }
+    if len(catalog) != len(fixtures) or catalog != expected:
+        raise ValueError("List each top-level report fixture exactly once with its actual launch context")
 
     ns1_roadmap = status.get("roadmap", {}).get("ns1_compat_hardware_qualification", {})
     if ns1_roadmap.get("status") != "roadmap" or ns1_roadmap.get("required_for_release") is not False:

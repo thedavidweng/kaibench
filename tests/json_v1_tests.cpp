@@ -4,6 +4,7 @@
 #include "bench/memory_workloads.hpp"
 #include "bench/runner.hpp"
 #include "gpu/vulkan_backend.hpp"
+#include "i18n/language.hpp"
 #include "report/json_v1.hpp"
 #include "report/report_store.hpp"
 
@@ -318,6 +319,12 @@ KB_TEST(json_v1_round_trips_report_and_atomic_writer_leaves_no_tmp_files) {
 
 #ifdef KAIBENCH_SOURCE_DIR
 KB_TEST(committed_sample_fixtures_parse_and_round_trip_cleanly) {
+    namespace i18n = kaibench::i18n;
+    struct RestoreLanguage {
+        i18n::Language previous = i18n::current_language();
+        ~RestoreLanguage() { i18n::set_language(previous); }
+    } restore;
+
     const std::filesystem::path fixtures_dir =
         std::filesystem::path(KAIBENCH_SOURCE_DIR) / "docs" / "verification" / "fixtures";
     KB_EXPECT_TRUE(std::filesystem::exists(fixtures_dir));
@@ -335,7 +342,17 @@ KB_TEST(committed_sample_fixtures_parse_and_round_trip_cleanly) {
         KB_EXPECT_EQ(parsed.run_id.rfind("fixture-", 0), 0U);
         KB_EXPECT_TRUE(!parsed.results.empty());
 
+        i18n::set_language(i18n::Language::En);
         const std::string reserialized = serialize_report_json_v1(parsed);
+        for (std::size_t i = 0; i < i18n::kLanguageCount; ++i) {
+            const auto language = static_cast<i18n::Language>(i);
+            i18n::set_language(language);
+            if (serialize_report_json_v1(parsed) != reserialized) {
+                throw std::runtime_error(entry.path().filename().string() +
+                                         ": report changed with UI language " + i18n::language_tag(language));
+            }
+        }
+        i18n::set_language(i18n::Language::En);
         BenchmarkReport round_tripped{};
         KB_EXPECT_TRUE(deserialize_report_json_v1(reserialized, round_tripped, err));
         KB_EXPECT_EQ(round_tripped.run_id, parsed.run_id);

@@ -545,6 +545,9 @@ KB_TEST(read_only_host_profile_scan_completes_without_allocating) {
     KB_EXPECT_TRUE(round.host_profile.has_value());
     KB_EXPECT_EQ(round.host_profile->program_id.value_or(""), std::string("0x0400000000010000"));
     KB_EXPECT_EQ(round.host_profile->profile_version, std::string("2"));
+    KB_EXPECT_EQ(round.host_profile->graphics.egl_gles_status, "unsupported");
+    KB_EXPECT_EQ(round.host_profile->graphics.jit_status, "not_tested");
+    KB_EXPECT_EQ(round.host_profile->graphics.video_decoder_status, "not_tested");
     KB_EXPECT_EQ(round.host_profile->post_init.address_space.status, ProbeStatus::Ok);
     KB_EXPECT_TRUE(round.host_profile->post_init.address_space.probe_complete);
     KB_EXPECT_EQ(*round.host_profile->post_init.address_space.largest_contiguous_unmapped_bytes,

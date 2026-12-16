@@ -11,7 +11,7 @@ This boundary note records the authoritative P0 release contract from `SPEC.md` 
 - Memory bandwidth and batched pointer-chase latency sweeps (`KB-006`).
 - Vulkan capability probe, compute/buffer bandwidth, and fixed-resolution **offscreen** graphics benchmarks (`KB-007`, `KB-008`, `KB-009`).
 - JSON Schema v1 atomic local persistence under `sdmc:/config/kaibench/`, on-device History, and compatible A/B comparison (`KB-010`).
-- Approved 640×360-logical dark two-pane UI with controller + touch navigation (`KB-012`), plus real dual-context hardware qualification (`KB-011`).
+- Approved 640×360-logical dark two-pane UI with controller + touch navigation (`KB-012`), plus [NS2 native hardware qualification](../verification/hardware-acceptance.md) (`KB-011`).
 - Host Profile: a read-only resource scan and A/B comparison of observed resources. It is not a homebrew compatibility database and it does not infer limits from Program ID. EGL/OpenGL ES is reported `unsupported`. JIT and hardware video decode are reported `not_tested` until the P1 probes below exist.
 
 ## Deferred to P1 (Explicitly Out of P0 Scope)
@@ -29,4 +29,4 @@ This boundary note records the authoritative P0 release contract from `SPEC.md` 
 
 ## Deferred to P2
 
-- Shareable PNG result export (`KB-018`, US-50), separate NS1-native build (`KB-019`), and optional opt-in public results database (`KB-020`).
+- Shareable PNG result export (`KB-018`, US-50), separate NS1-native build (`KB-019`), optional opt-in public results database (`KB-020`), and NS1 compatibility-context qualification (`KB-022`).

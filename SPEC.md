@@ -1,6 +1,6 @@
 # KaiBench — Nintendo Switch 2 performance benchmark and diagnostics
 
-Status: proposed, ready for agent implementation planning. Scope: standalone NRO, NS2-first. Design reference: `design/overview.png` (1280 × 720 render of the in-app UI). This spec follows [to-spec](https://github.com/mattpocock/skills/blob/main/skills/engineering/to-spec/SKILL.md). Requirements are authoritative; suggested implementation choices may change with evidence. No project repository or issue tracker was supplied.
+Original proposal: [#1](https://github.com/thedavidweng/KaiBench/issues/1). Scope: standalone NRO, NS2-first. Design reference: `design/overview.png` (1280 × 720 render of the in-app UI). This spec follows [to-spec](https://github.com/mattpocock/skills/blob/main/skills/engineering/to-spec/SKILL.md). Requirements are authoritative; suggested implementation choices may change with evidence.
 
 ## Problem Statement
 
@@ -217,7 +217,7 @@ Test externally observable behavior at the highest practical seam, not internal 
 
 ### Suggested ticket slicing and sequencing
 
-These are outcome-oriented work items, not rigid source file assignments. Create actual tracker issues from these only when a repository/issue tracker is available; apply `ready-for-agent` as instructed by to-spec if configured. Prefer vertical slices with real NRO output. Research unknowns early; record decisions in concise ADRs only where valuable. Do not turn this spec into a sprawling architecture or require every P1/P2 feature before P0.
+These are outcome-oriented work items, not rigid source file assignments. Prefer vertical slices with real NRO output. Research unknowns early; record decisions in concise ADRs only where valuable. Do not turn this spec into a sprawling architecture or require every P1/P2 feature before P0.
 
 #### Phase 0 Spike (Blocking Gate)
 `KB-001` and `KB-002` MUST complete and pass before `KB-003`–`KB-012` begin:
@@ -258,7 +258,3 @@ These are outcome-oriented work items, not rigid source file assignments. Create
 - Implement the smallest credible vertical slice first: build/launch → probes → simple correct CPU/memory measurements → local report → approved UI → Vulkan offscreen → comparison. Research may run in parallel. The agent may choose compatible libraries and refine workload parameters based on measured evidence; document material deviations. Do not silently redesign the approved UI or turn suggested dependencies into a mandatory stack without verifying compatibility.
 - Keep a machine-readable release/provenance record, sample reports labeled fixtures, and manual hardware checklist. Each issue includes acceptance criteria and explicit host-vs-hardware status. Do not report hardware validation when only cross-build or emulator/host tests ran.
 - Open decisions: precise supported OunceVK APIs, NS1-context Vulkan behavior, actual resource budgets/core masks, sensor semantics, UI backend and reusable code licensing, calibrated standard workload sizes, actual scoring baseline. The approved visual direction and offline/non-destructive/measurement-integrity constraints are not open decisions.
-
-### Tracker handoff
-
-The skill expects an issue tracker and triage vocabulary. No KaiBench repository was found in the connected installation by name and no destination was supplied, so this is a portable spec rather than a published issue. In the target repo, run `/setup-matt-pocock-skills` if the tracker/labels are not configured, add the two design references alongside the spec, and publish the spec to the configured tracker with `ready-for-agent`. No repository or issue has been created as part of this handoff.
