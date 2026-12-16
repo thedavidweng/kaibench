@@ -29,6 +29,7 @@ REQUIRED_TOP_LEVEL_KEYS = {
     "launch_context",
     "probes",
     "results",
+    "inferences",
     "errors",
 }
 VALID_PROFILES = {"quick", "standard"}
@@ -47,8 +48,6 @@ VALID_SUBTEST_STATUSES = {
 }
 CANONICAL_UNITS = {
     "ns",
-    "us",
-    "ms",
     "MiB/s",
     "IOPS",
     "files/s",
@@ -59,11 +58,8 @@ CANONICAL_UNITS = {
     "MTex/s",
     "FPS",
     "KDraws/s",
-    "Hz",
-    "mC",
-    "bytes",
 }
-LOWER_IS_BETTER_UNITS = {"ns", "us", "ms"}
+LOWER_IS_BETTER_UNITS = {"ns"}
 
 
 class SchemaValidationError(ValueError):
@@ -121,7 +117,7 @@ def load_and_validate_report(path: pathlib.Path) -> dict[str, Any]:
     for obj_key in ("build_info", "environment", "launch_context", "probes"):
         if not isinstance(doc[obj_key], dict):
             raise SchemaValidationError(f"{path}: '{obj_key}' must be an object")
-    for arr_key in ("results", "errors"):
+    for arr_key in ("results", "inferences", "errors"):
         if not isinstance(doc[arr_key], list):
             raise SchemaValidationError(f"{path}: '{arr_key}' must be an array")
 
@@ -141,7 +137,7 @@ def load_and_validate_report(path: pathlib.Path) -> dict[str, Any]:
         if not isinstance(metrics, dict):
             raise SchemaValidationError(f"{path}: results[{i}].metrics must be an object")
         unit = metrics.get("unit")
-        if unit not in CANONICAL_UNITS:
+        if not isinstance(unit, str) or unit not in CANONICAL_UNITS:
             raise SchemaValidationError(f"{path}: results[{i}] non-canonical unit {unit!r}")
 
     return doc

@@ -772,9 +772,8 @@ KB_TEST(runner_uses_committed_allocator_free_space_and_rechecks_before_each_step
 
 KB_TEST(large_alignment_uses_the_allocator_pool_and_partial_verification_survives_cancel) {
     AllocationProbeConfig config{};
-    config.cap_bytes = 64ULL * kMiB;
+    KB_EXPECT_EQ(config.alignment_bytes, 64ULL * 1024ULL);
     config.alignment_bytes = kHostAllocationLargeAlignment;
-    config.steps = {2ULL * kMiB, 4ULL * kMiB, 8ULL * kMiB};
     config.observe_budget = [] { return AllocationBudget{2ULL << 30U, 12ULL * kMiB}; };
     int fake_block = 0;
     int releases = 0;

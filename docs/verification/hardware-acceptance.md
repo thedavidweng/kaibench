@@ -62,6 +62,7 @@ Launch the **exact same `kaibench.nro` binary** inside an NS2 native title conte
 
 - [ ] Confirm offscreen GPU `FPS` is not throttled by display refresh / VSync (`presentation_mode: "offscreen_only"`).
 - [ ] Repeat **Docked** (3× Standard, if supported and available): Run IDs `______________________`
+- [ ] If Docked testing is unavailable at sign-off, record `status: "docked_unavailable"` and a non-empty `skip_reason` for `hardware_handheld_docked_comparison` instead of claiming it passed. The native Handheld runs and all other applicable checks remain mandatory.
 
 ---
 
@@ -82,11 +83,11 @@ Compute CV across the 3+ `Standard` runs separately for each supported mode:
 ## 5. Functional & Integrity Checks on Real Console
 
 - [ ] **Black-screen warning:** Overview **Run Performance Benchmark** and GPU-only runs show the warning before every start. **Back** is initially focused; B dismisses it without running. Explicit Start works with both controller and a fresh touch. No Storage/Stress Test is included in the Overview run.
-- [ ] **In-app A/B Comparison (`History -> Compare A vs B`):** Compare two NS2 native reports from the same mode; verify lower-is-better latency direction and the `INCOMPARABLE` guard if `timing_method` or `thread_count` differs.
+- [ ] **In-app A/B Comparison (`History -> Compare A vs B`):** Compare two NS2 native reports from the same mode; verify lower-is-better latency direction and the `INCOMPARABLE` guard for different timing methods or fixed thread counts. Two `max_permitted_cores` runs can still compare at different thread counts; show both counts.
 - [ ] **Cancellation Latency:** Press `(B) Cancel` mid-benchmark; confirm transition to `cancelled` in **`<= 1 s`** and partial JSON persisted cleanly without corrupting prior reports.
 - [ ] **Low-Memory Contract:** Verify any subtest exceeding available memory ceiling skips cleanly with `SKIPPED_INSUFFICIENT_MEMORY` (`available_bytes` & `required_bytes` recorded) rather than shrinking working sets or render targets.
-- [ ] **Storage Hygiene:** Verify reports and diagnostics stay under `sdmc:/config/kaibench/` with no leftover `.tmp` files.
-- [ ] **Controller & Touch + Scaling:** Verify D-pad/left-stick, `(A)/(B)/(X)/(Y)/(+)`, and touch navigation work cleanly in Handheld (`1280×720`) and Docked output without text clipping.
+- [ ] **Storage Hygiene:** Verify all writes, including reports, diagnostics and temporary data, stay under `sdmc:/config/kaibench/`. Check for writes outside that directory and leftover `.tmp` files; both counts must be zero.
+- [ ] **Controller & Touch + Scaling:** Verify D-pad/left-stick, `(A)/(B)/(X)/(Y)/(+)`, and touch navigation work cleanly in Handheld (`1280×720`) and Docked output where available, without text clipping.
 - [ ] **Console Language & Fonts:** For each of `zh-Hans`, `zh-Hant`, `ja`, `ko`, `th` and one European language, set the console language, launch KaiBench and confirm the UI text and Horizon shared-font glyphs match the language (no missing-glyph boxes, Han forms follow the region), nothing clips past the content edge, and `lifecycle.log` shows `language_detect: 0` and `fonts_loaded: 0`. An unsupported language (for example `sv`) must show English. Saved JSON must stay English.
 - [ ] **Screen Capture Evidence:** Attach real hardware screenshots (`Overview`, `System Info`, `GPU`, `History Compare`) alongside exported JSON v1 reports.
 

@@ -156,7 +156,7 @@ Header declarations in libounce were inspected for SVC, clock, temperature and A
 ### Results, comparison and scoring
 
 #### JSON Schema v1 Contract
-- **Required top-level fields:** `schema_version` (`"1.0"`), `run_id`, `profile`, `status` (`completed` | `partial` | `cancelled` | `failed`), `build_info`, `environment`, `launch_context`, `probes`, `results`, `errors`.
+- The [v1 JSON Schema](docs/reference/report-v1.schema.json) defines required fields, types and allowed values. Keep the desktop comparison tool and on-device reader in sync.
 - **Canonical units & serialization:** Use `ns` for latency/durations, `MiB/s` for bandwidth, `GFLOP/s` for compute, `Hz` for clocks, `mC` for temperature, and `bytes` for memory/size probes. Serialize missing or unavailable numeric values as `null` paired with an explicit status (`SKIPPED_INSUFFICIENT_MEMORY`, `UNSUPPORTED`, `FAILED`, `CANCELLED`); never serialize `NaN` or `Infinity`. Store observations and inferences separately.
 - **Structured error objects:** Every error entry in `errors` (and per-probe/per-subtest failure details) must include `domain` (e.g., `horizon_svc`, `vulkan`, `runner`, `storage`), `code` (numeric/symbolic `Result` or `VkResult`), and a human-readable `reason`.
 - **Partial/cancelled comparability:** Cancelled or partial runs retain `status: "cancelled"` or `"partial"` at the run level and never publish complete category scores. Already-completed subtests within a partial/cancelled run remain inspectable and comparable *only* when their comparability keys (`test_id`, `workload_version`, `dataset_digest`, `resolution`, `precision`, `backend`, `timing_method`, `profile`) match and no invalidating environment change occurred.

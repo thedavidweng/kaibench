@@ -431,10 +431,16 @@ def verify_provenance() -> None:
         "hardware_ns2_native_3x_standard",
         "hardware_handheld_docked_comparison",
     ):
-        if hw_gate not in gates:
+        gate = gates.get(hw_gate)
+        if not isinstance(gate, dict):
             raise ValueError(f"release-status.json missing hardware gate: {hw_gate}")
+        if verified and hw_gate == "hardware_handheld_docked_comparison" and gate.get("status") == "docked_unavailable":
+            reason = gate.get("skip_reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError("An unavailable Docked comparison needs a skip_reason")
+            continue
         expected_status = "passed" if verified else "pending_console_access"
-        if gates[hw_gate].get("status") != expected_status:
+        if gate.get("status") != expected_status:
             raise ValueError(f"Hardware gate {hw_gate} must be {expected_status} for hardware_verified={verified}")
 
     native = gates["hardware_ns2_native_3x_standard"]
@@ -447,7 +453,9 @@ def verify_provenance() -> None:
         not isinstance(entry, dict) or entry.get("is_real_hardware") is not False for entry in fixtures
     ):
         raise ValueError("Every synthetic fixture must explicitly set is_real_hardware=false")
-    catalog = {entry.get("path"): entry.get("context") for entry in fixtures}
+    if any(not isinstance(entry.get("path"), str) for entry in fixtures):
+        raise ValueError("Each synthetic fixture needs a path")
+    catalog = {entry["path"]: entry.get("context") for entry in fixtures}
     expected = {
         path.relative_to(ROOT).as_posix(): json.loads(path.read_text(encoding="utf-8"))["launch_context"]["kind"]
         for path in (ROOT / "docs/verification/fixtures").glob("*.json")
@@ -742,6 +750,18 @@ def verify_compare_cli() -> None:
         if run_cli(str(p_bad_ver), str(f_ns2)).returncode != 2:
             raise ValueError("Unsupported schema_version must fail with exit code 2")
 
+        bad_unit = copy.deepcopy(sto_base)
+        bad_unit["results"][0]["metrics"]["unit"] = "Hz"
+        invalid = tmp_dir / "invalid.json"
+        for name, report in (
+            ("missing inferences", {k: v for k, v in sto_base.items() if k != "inferences"}),
+            ("non-array inferences", {**sto_base, "inferences": {}}),
+            ("probe unit used as a result unit", bad_unit),
+        ):
+            invalid.write_text(json.dumps(report), encoding="utf-8")
+            if run_cli(str(invalid), str(p_base)).returncode != 2:
+                raise ValueError(f"{name} must fail with exit code 2")
+
     print("kaibench_compare.py CLI & regression gate checks OK")
 
 
@@ -758,6 +778,13 @@ def verify_compare_parity() -> None:
     spec.loader.exec_module(compare_mod)
 
     schema = load_report_schema()
+    required = set(schema["required"])
+    units = set(schema["$defs"]["AggregatedMetrics"]["properties"]["unit"]["enum"])
+    if compare_mod.REQUIRED_TOP_LEVEL_KEYS != required:
+        raise ValueError("Desktop comparison required fields differ from report-v1.schema.json")
+    if compare_mod.CANONICAL_UNITS != units or CANONICAL_RESULT_UNITS != units:
+        raise ValueError("Result units differ from report-v1.schema.json")
+
     parity = ROOT / "docs" / "verification" / "fixtures" / "parity"
     cases_path = parity / "cases.txt"
     lines = [ln for ln in cases_path.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
