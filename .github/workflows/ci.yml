@@ -21,6 +21,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check tracked instructions and generated caches
+        run: python3 scripts/check-index.py
+
       - name: Install pinned build dependencies
         run: |
           sudo apt-get update

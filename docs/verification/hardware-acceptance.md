@@ -22,11 +22,10 @@ Because no physical Nintendo Switch 2 console is attached to CI/build hosts, exe
    - [ ] Release archive checksum recorded (`sha256sum KaiBench-v0.1.0-ns2.tar.gz`): `______________________________`
    - [ ] Console: `Nintendo Switch 2` | Firmware (`HOS`): `__________` | HEN / CFW build: `__________`
    - [ ] Clean environment confirmed: no `sys-clk`, fan overrides, thermal limit overrides, or background overlays; power source & battery level noted (`AC attached` / `Battery ___%`); `sdmc:/config/kaibench/` initially empty or backed up.
-3. **Run dual-context qualification:**
-   - Launch `kaibench.nro` in **Context B (`ns2_native`)** and **Context A (`ns1_compat`, e.g., Seedsow Demo)** using interleaved order `B1 -> A1 -> B2 -> A2 -> B3 -> A3` (`Standard` profile, 30–60 s cooldown between runs).
-   - Exercise **Handheld (`1280×720`)** first, then **Docked** separately.
+3. **Run NS2 native qualification:**
+   - Follow the repeat and cooldown rules below for Handheld and, where available, Docked. Record each mode separately.
    - Verify `(B) Cancel` unwinds in `<= 1 s` and preserves partial JSON.
-   - Copy `sdmc:/config/kaibench/*.json` and console capture screenshots back for review before updating `provenance/release-status.json` or closing GitHub issue `#1`.
+   - Copy `sdmc:/config/kaibench/*.json` and console capture screenshots back for review before updating `provenance/release-status.json`.
 
 ---
 
@@ -63,6 +62,7 @@ Launch the **exact same `kaibench.nro` binary** inside an NS2 native title conte
 
 - [ ] Confirm offscreen GPU `FPS` is not throttled by display refresh / VSync (`presentation_mode: "offscreen_only"`).
 - [ ] Repeat **Docked** (3× Standard, if supported and available): Run IDs `______________________`
+- [ ] If Docked testing is unavailable at sign-off, record `status: "docked_unavailable"` and a non-empty `skip_reason` for `hardware_handheld_docked_comparison` instead of claiming it passed. The native Handheld runs and all other applicable checks remain mandatory.
 
 ---
 
@@ -83,11 +83,11 @@ Compute CV across the 3+ `Standard` runs separately for each supported mode:
 ## 5. Functional & Integrity Checks on Real Console
 
 - [ ] **Black-screen warning:** Overview **Run Performance Benchmark** and GPU-only runs show the warning before every start. **Back** is initially focused; B dismisses it without running. Explicit Start works with both controller and a fresh touch. No Storage/Stress Test is included in the Overview run.
-- [ ] **In-app A/B Comparison (`History -> Compare A vs B`):** Compare two NS2 native reports from the same mode; verify lower-is-better latency direction and the `INCOMPARABLE` guard if `timing_method` or `thread_count` differs.
+- [ ] **In-app A/B Comparison (`History -> Compare A vs B`):** Compare two NS2 native reports from the same mode; verify lower-is-better latency direction and the `INCOMPARABLE` guard for different timing methods or fixed thread counts. Two `max_permitted_cores` runs can still compare at different thread counts; show both counts.
 - [ ] **Cancellation Latency:** Press `(B) Cancel` mid-benchmark; confirm transition to `cancelled` in **`<= 1 s`** and partial JSON persisted cleanly without corrupting prior reports.
 - [ ] **Low-Memory Contract:** Verify any subtest exceeding available memory ceiling skips cleanly with `SKIPPED_INSUFFICIENT_MEMORY` (`available_bytes` & `required_bytes` recorded) rather than shrinking working sets or render targets.
-- [ ] **Storage Hygiene:** Verify all saved files reside solely under `sdmc:/config/kaibench/*.json` (zero `.tmp` leftovers, zero writes outside app-owned directory).
-- [ ] **Controller & Touch + Scaling:** Verify D-pad/left-stick, `(A)/(B)/(X)/(Y)/(+)`, and touch navigation work cleanly in Handheld (`1280×720`) and Docked output without text clipping.
+- [ ] **Storage Hygiene:** Verify all writes, including reports, diagnostics and temporary data, stay under `sdmc:/config/kaibench/`. Check for writes outside that directory and leftover `.tmp` files; both counts must be zero.
+- [ ] **Controller & Touch + Scaling:** Verify D-pad/left-stick, `(A)/(B)/(X)/(Y)/(+)`, and touch navigation work cleanly in Handheld (`1280×720`) and Docked output where available, without text clipping.
 - [ ] **Console Language & Fonts:** For each of `zh-Hans`, `zh-Hant`, `ja`, `ko`, `th` and one European language, set the console language, launch KaiBench and confirm the UI text and Horizon shared-font glyphs match the language (no missing-glyph boxes, Han forms follow the region), nothing clips past the content edge, and `lifecycle.log` shows `language_detect: 0` and `fonts_loaded: 0`. An unsupported language (for example `sv`) must show English. Saved JSON must stay English.
 - [ ] **Screen Capture Evidence:** Attach real hardware screenshots (`Overview`, `System Info`, `GPU`, `History Compare`) alongside exported JSON v1 reports.
 
@@ -112,7 +112,7 @@ NS1 compatibility-context qualification and cross-context comparisons are deferr
 
 ## 8. Host Profile across titles
 
-This procedure collects observations. It does not decide whether another homebrew application runs, and it does not mark KaiBench hardware-verified. Leave issue `#1` open. Brotato and It Takes Two are examples, not built-in profiles. Do not invent title-specific resource values.
+This procedure collects observations. It does not decide whether another homebrew application runs, and it does not mark KaiBench hardware-verified. Brotato and It Takes Two are examples, not built-in profiles. Do not invent title-specific resource values.
 
 Use the same `kaibench.nro`, console, firmware, kaiHEN build, and operation mode for every title. Record the NRO SHA-256 from the release archive before you start. Do not change clocks, fan curves, or thermal limits.
 

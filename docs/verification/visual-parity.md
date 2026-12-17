@@ -18,10 +18,10 @@ For local real-report replay, run the visual test with `KAIBENCH_REPLAY_REPORT_D
 |---|---|---|---|
 | Header (`y=0..48`) | Benchmark-bars glyph (`x=23`), `KaiBench` (`x=44`), `v0.1 · Switch 2` right-aligned (`x=618`), white rule at `y=48` spanning `x=15..625` | Exact palette & alignment (`2x` scaled to `1280×720`) | Pass |
 | Sidebar (`x=0..158`) | `#323232` fill; `Overview`, `CPU`, `GPU`, `Memory`, `Storage`, `Stress Test`, `History`, `System Info`, `Host Profile` at 28-unit spacing from `y=60`; active item marked by a 2-unit `#00FFCC` accent bar | Exact item order, spacing, accent bar, and sidebar fill | Pass |
-| Overview Header & Context | `System overview`, `Nintendo Switch 2 · Handheld`, context strip (`x=175, y=112, 443×34`) with `#00FFCC` dot | Exact coordinates, dot position `(188, 129)`, hairline row rules | Pass |
-| Summary Cards (`y=158`) | 3 equal `141×76` cards (`10`-unit gaps): `Single-Core`, `Multi-Core`, `GPU Vulkan` showing `—` and `Not tested` | Exact card geometry, hairline `#4E4E4E` borders, `—` / `Not tested` | Pass |
-| Primary CTA (`y=246`) | `Run Performance Benchmark` (`443×39`, Horizon button with `#40C8E8` focus frame and `#00FFCC` label) | Original geometry; updated wording limits the action to CPU/Memory/GPU | Host renderer verified; committed overview reference predates the wording change |
-| Footer (`y=323..360`) | White rule at `y=323`, `Local results only` left, Horizon circular button glyphs + hints right | Exact rule, `Ⓐ Ⓑ Ⓧ ⊕` glyphs, dynamic action hints | Pass |
+| Overview Header & Context | Host Program ID, operation mode and launch context | `Host performance`, host ID, `Handheld` and native context with accent dot | Pass |
+| Summary Cards | Named CPU and GPU measurements, not scores | `CPU Single-Core`, `CPU Multi-Core` and `GPU Compute` each show `—` / `Not tested` when idle | Pass |
+| Actions | Separate benchmark and comparison controls | `Run Performance Benchmark` has focus; `Compare saved runs` sits alongside it. The next-run line limits the benchmark to CPU, memory and GPU. | Pass |
+| Footer | Local status and controller hints | `Local results only` with A Run, X Profile, Y Compare and B Sidebar | Pass |
 
 *Renderer note:* Text is rasterized by FreeType. The NRO draws the Horizon shared fonts, while host captures use embedded Noto Sans subsets, so glyph shapes differ slightly from the console (see ADR 0001); controller hints use Horizon-style circular glyphs instead of literal `(A)` labels. `Canvas::scaling_kind()` distinguishes native 720p, native 1080p, and 720p upscaled to 1080p.
 
