@@ -3,6 +3,7 @@
 #include "compiled_shaders.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,8 @@ namespace kaibench::bench {
 namespace {
 
 using namespace kaibench::gpu;
+
+#include "gpu/detail/gpu_validation.inc"
 
 template <typename ExecT>
 void assign_optional_gfx_slice_fields(ExecT& exec,
@@ -830,21 +833,31 @@ CpuWorkloadOps make_fp32_workload(RunProfile profile, std::shared_ptr<IGpuComput
 
         double max_abs_err = 0.0;
         std::size_t worst_idx = 0U;
-        for (std::uint32_t i = 0U; i < elements; ++i) {
-            const float out_v = out_f[i];
-            if (!std::isfinite(out_v)) {
-                return ValidationReport{true, false, "finite", "non-finite",
-                                        "Non-finite FP32 output at index " + std::to_string(i)};
+        std::size_t nonfinite_idx = static_cast<std::size_t>(-1);
+        if (gpu_validation::count_pattern_mismatches(in_f, ref_in.data(), elements, 64U) == 0U) {
+            max_abs_err = gpu_validation::scan_max_abs_error_fp32(
+                out_f, ref_out.data(), elements, 64U, worst_idx, nonfinite_idx);
+        } else {
+            for (std::uint32_t i = 0U; i < elements; ++i) {
+                const float out_v = out_f[i];
+                if (!std::isfinite(out_v)) {
+                    nonfinite_idx = i;
+                    break;
+                }
+                const std::uint32_t slot = i % 64U;
+                const float exp_v = (in_f[i] == ref_in[slot])
+                                        ? ref_out[slot]
+                                        : reference_fma_fp32_element(in_f[i], iterations, kScale, kBias);
+                const double err = std::abs(static_cast<double>(out_v) - static_cast<double>(exp_v));
+                if (err > max_abs_err) {
+                    max_abs_err = err;
+                    worst_idx = i;
+                }
             }
-            const std::uint32_t slot = i % 64U;
-            const float exp_v = (in_f[i] == ref_in[slot])
-                                    ? ref_out[slot]
-                                    : reference_fma_fp32_element(in_f[i], iterations, kScale, kBias);
-            const double err = std::abs(static_cast<double>(out_v) - static_cast<double>(exp_v));
-            if (err > max_abs_err) {
-                max_abs_err = err;
-                worst_idx = i;
-            }
+        }
+        if (nonfinite_idx != static_cast<std::size_t>(-1)) {
+            return ValidationReport{true, false, "finite", "non-finite",
+                                    "Non-finite FP32 output at index " + std::to_string(nonfinite_idx)};
         }
         const bool ok = max_abs_err <= 1e-3;
         return ValidationReport{
@@ -969,22 +982,32 @@ CpuWorkloadOps make_fp16_workload(RunProfile profile, std::shared_ptr<IGpuComput
 
         double max_abs_err = 0.0;
         std::size_t worst_idx = 0U;
-        for (std::uint32_t i = 0U; i < elements; ++i) {
-            const float out_v = fp16_bits_to_float32(out_h[i]);
-            if (!std::isfinite(out_v)) {
-                return ValidationReport{true, false, "finite", "non-finite",
-                                        "Non-finite FP16 output at index " + std::to_string(i)};
+        std::size_t nonfinite_idx = static_cast<std::size_t>(-1);
+        if (gpu_validation::count_pattern_mismatches(in_h, ref_in.data(), elements, 32U) == 0U) {
+            max_abs_err = gpu_validation::scan_max_abs_error_fp16(
+                out_h, ref_out.data(), elements, 32U, worst_idx, nonfinite_idx);
+        } else {
+            for (std::uint32_t i = 0U; i < elements; ++i) {
+                const float out_v = gpu_validation::fp16_lookup(out_h[i]);
+                if (!std::isfinite(out_v)) {
+                    nonfinite_idx = i;
+                    break;
+                }
+                const std::uint32_t slot = i % 32U;
+                const float exp_v = (in_h[i] == ref_in[slot])
+                                        ? ref_out[slot]
+                                        : reference_fma_fp16_element(
+                                              gpu_validation::fp16_lookup(in_h[i]), iterations, kScale, kBias);
+                const double err = std::abs(static_cast<double>(out_v) - static_cast<double>(exp_v));
+                if (err > max_abs_err) {
+                    max_abs_err = err;
+                    worst_idx = i;
+                }
             }
-            const std::uint32_t slot = i % 32U;
-            const float exp_v = (in_h[i] == ref_in[slot])
-                                    ? ref_out[slot]
-                                    : reference_fma_fp16_element(
-                                          fp16_bits_to_float32(in_h[i]), iterations, kScale, kBias);
-            const double err = std::abs(static_cast<double>(out_v) - static_cast<double>(exp_v));
-            if (err > max_abs_err) {
-                max_abs_err = err;
-                worst_idx = i;
-            }
+        }
+        if (nonfinite_idx != static_cast<std::size_t>(-1)) {
+            return ValidationReport{true, false, "finite", "non-finite",
+                                    "Non-finite FP16 output at index " + std::to_string(nonfinite_idx)};
         }
         const bool ok = max_abs_err <= 0.005;
         return ValidationReport{
@@ -1092,20 +1115,13 @@ CpuWorkloadOps make_buffer_bandwidth_workload(RunProfile profile,
         const auto* out_f = reinterpret_cast<const float*>(st.last_output_bytes.data());
         const std::size_t float_count = static_cast<std::size_t>(vec4_count) * 4U;
         const float expected_delta = kBias * static_cast<float>(passes);
-        double max_err = 0.0;
         std::size_t worst_idx = 0U;
-        for (std::size_t i = 0U; i < float_count; ++i) {
-            const float exp_v = in_f[i] + expected_delta;
-            const float out_v = out_f[i];
-            if (!std::isfinite(out_v)) {
-                return ValidationReport{true, false, "finite", "non-finite",
-                                        "Non-finite bandwidth buffer element"};
-            }
-            const double err = std::abs(static_cast<double>(out_v) - static_cast<double>(exp_v));
-            if (err > max_err) {
-                max_err = err;
-                worst_idx = i;
-            }
+        std::size_t nonfinite_idx = static_cast<std::size_t>(-1);
+        const double max_err = gpu_validation::scan_max_abs_error_affine(
+            in_f, out_f, float_count, expected_delta, worst_idx, nonfinite_idx);
+        if (nonfinite_idx != static_cast<std::size_t>(-1)) {
+            return ValidationReport{true, false, "finite", "non-finite",
+                                    "Non-finite bandwidth buffer element"};
         }
         const bool ok = max_err <= 1e-4;
         return ValidationReport{

@@ -127,6 +127,17 @@ enum class VulkanImageKind {
     SampledTexture,
 };
 
+/// One leg of a batched transfer upload: staging buffer copy or texture image upload.
+struct VulkanTransferCopy {
+    VkHandle staging_buf{kNullVkHandle};
+    VkHandle dst_buffer{kNullVkHandle};
+    VkHandle dst_image{kNullVkHandle};
+    std::uint64_t size{0ULL};
+    std::uint32_t width{0U};
+    std::uint32_t height{0U};
+    bool is_image{false};
+};
+
 /// Narrow seam abstracting Vulkan device/resource/submission calls for OunceVK and host fault injection.
 class IVulkanDeviceOps {
 public:
@@ -223,6 +234,50 @@ public:
                                                  VkHandle mod,
                                                  VkHandle& out_pipe) = 0;
     virtual void destroy_pipeline(VkHandle device, VkHandle pipe) = 0;
+
+    /// Optional batching capability: when false, callers fall back to split per-copy submissions.
+    [[nodiscard]] virtual bool supports_batched_compute_recording() const noexcept { return false; }
+    [[nodiscard]] virtual bool supports_batched_transfer_recording() const noexcept { return false; }
+
+    /// Records transfer-in copy + compute dispatch + transfer-out copy into one command buffer.
+    /// Only called when supports_batched_compute_recording() is true.
+    virtual std::int32_t record_compute_transfer_pipeline(VkHandle cmd_buf,
+                                                          VkHandle query_pool,
+                                                          bool use_ts,
+                                                          VkHandle pipeline,
+                                                          VkHandle pipeline_layout,
+                                                          VkHandle desc_set_ab,
+                                                          VkHandle desc_set_ba,
+                                                          VkHandle staging_buf,
+                                                          VkHandle buf_a,
+                                                          VkHandle final_buf,
+                                                          std::uint64_t size,
+                                                          const GpuDispatchParams& params) {
+        (void)cmd_buf;
+        (void)query_pool;
+        (void)use_ts;
+        (void)pipeline;
+        (void)pipeline_layout;
+        (void)desc_set_ab;
+        (void)desc_set_ba;
+        (void)staging_buf;
+        (void)buf_a;
+        (void)final_buf;
+        (void)size;
+        (void)params;
+        return -8;  // VK_ERROR_FEATURE_NOT_PRESENT
+    }
+
+    /// Records several independent buffer copies into one command buffer.
+    /// Only called when supports_batched_transfer_recording() is true.
+    virtual std::int32_t record_transfer_batch(VkHandle cmd_buf,
+                                               const VulkanTransferCopy* copies,
+                                               std::size_t copy_count) {
+        (void)cmd_buf;
+        (void)copies;
+        (void)copy_count;
+        return -8;  // VK_ERROR_FEATURE_NOT_PRESENT
+    }
 
     virtual std::int32_t record_buffer_copy(VkHandle cmd_buf,
                                             VkHandle src,

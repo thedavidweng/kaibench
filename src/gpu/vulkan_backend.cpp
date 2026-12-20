@@ -59,6 +59,7 @@ const char* depth_format_name(VulkanDepthFormat fmt) noexcept {
     return "D32_SFLOAT";
 }
 
+
 class VulkanGpuBackend final : public IGpuBackend {
 public:
     VulkanGpuBackend(VulkanCapabilityReport caps, std::shared_ptr<IVulkanDeviceOps> ops)
@@ -108,547 +109,9 @@ public:
     const VulkanCapabilityReport& capabilities() const noexcept override { return caps_; }
     bool is_device_lost() const noexcept override { return device_lost_.load(std::memory_order_acquire); }
 
-    GpuDispatchResult dispatch_compute(const GpuDispatchParams& params,
-                                       const std::vector<std::uint8_t>& input_bytes,
-                                       std::vector<std::uint8_t>& output_bytes,
-                                       const std::atomic<bool>& cancel_flag) override {
-        const std::string fallback_method =
-            caps_.timestamps_supported ? "vk_timestamp" : "wall_clock_fence";
 
-        if (!caps_.available) {
-            return make_unavailable_dispatch(fallback_method);
-        }
-        if (device_lost_.load(std::memory_order_acquire)) {
-            return make_device_lost_dispatch("Previous Vulkan device loss");
-        }
-
-        if (params.kernel == GpuKernelKind::Fp16Fma &&
-            !(caps_.features.shader_float16 && caps_.features.storage_buffer_16bit_access)) {
-            return make_unsupported_dispatch(
-                kVkErrorFeatureNotPresent,
-                "Requires shaderFloat16 and storageBuffer16BitAccess",
-                params.test_id,
-                fallback_method);
-        }
-
-        if (!caps_.selected_compute_queue_family.has_value()) {
-            return make_unsupported_dispatch(
-                kVkErrorFeatureNotPresent, "No compute queue family", params.test_id, fallback_method);
-        }
-        if (params.workgroup_size_x != 64U) {
-            return handle_vk_failure(
-                kVkErrorInitializationFailed, "workgroupSize", "Unsupported workgroup size", fallback_method);
-        }
-
-        if (const std::int32_t pending = poll_pending_submissions(); pending != kVkSuccess) {
-            return handle_vk_failure(
-                pending, "vkGetFenceStatus", "Previous Vulkan submission is still pending or failed", fallback_method);
-        }
-
-        const std::uint64_t buf_size = static_cast<std::uint64_t>(input_bytes.size());
-        if (buf_size == 0ULL) {
-            return handle_vk_failure(
-                kVkErrorInitializationFailed, params.test_id.c_str(), "Empty input buffer", fallback_method);
-        }
-
-        const std::uint64_t required_bytes =
-            (params.required_bytes > 0ULL) ? params.required_bytes : buf_size * 3ULL;
-
-        if (!initialized_) {
-            std::uint64_t avail_bytes = 0ULL;
-            if (!check_vulkan_device_memory_budget(caps_, required_bytes, avail_bytes)) {
-                return make_compute_oom_result(
-                    kVkErrorOutOfDeviceMemory,
-                    "memoryBudget",
-                    "Compute workload exceeds Vulkan device heap budget",
-                    required_bytes,
-                    avail_bytes,
-                    fallback_method);
-            }
-        }
-
-        if (const auto err = ensure_initialized()) {
-            return make_compute_err_result(*err, fallback_method, required_bytes);
-        }
-
-        if (cancel_flag.load(std::memory_order_acquire)) {
-            return make_cancelled_dispatch(params.test_id, fallback_method);
-        }
-
-        VkHandle pipeline = kNullVkHandle;
-        if (const auto err = ensure_pipeline(params, pipeline)) {
-            return make_compute_err_result(*err, fallback_method, required_bytes);
-        }
-
-        if (buffer_capacity_ < buf_size || buf_a_ == kNullVkHandle || buf_b_ == kNullVkHandle ||
-            staging_buf_ == kNullVkHandle) {
-            std::uint64_t avail_bytes = 0ULL;
-            if (!check_live_memory_budget(required_bytes,
-                                          compute_device_bytes_ + compute_host_bytes_,
-                                          /*can_evict_compute=*/false,
-                                          /*can_evict_gfx=*/true,
-                                          avail_bytes)) {
-                return make_compute_oom_result(
-                    kVkErrorOutOfDeviceMemory,
-                    "memoryBudget",
-                    "Compute workload exceeds Vulkan device heap budget",
-                    required_bytes,
-                    avail_bytes,
-                    fallback_method);
-            }
-            if (auto err = ensure_buffers(buf_size)) {
-                if (is_vulkan_oom_result(err->vk_result) && !gfx_pending_ &&
-                    (rt_width_ > 0U || gfx_assets_ready_)) {
-                    release_render_targets();
-                    release_graphics_assets();
-                    err = ensure_buffers(buf_size);
-                }
-                if (err) {
-                    return make_compute_err_result(*err, fallback_method, required_bytes);
-                }
-            }
-        } else {
-            ops_->update_compute_descriptor_sets(
-                device_, desc_set_ab_, desc_set_ba_, buf_a_, buf_b_, buf_size);
-        }
-
-        if (const auto err = upload_input(input_bytes, buf_size)) {
-            return make_compute_err_result(*err, fallback_method, required_bytes);
-        }
-
-        if (cancel_flag.load(std::memory_order_acquire)) {
-            return make_cancelled_dispatch(params.test_id, fallback_method);
-        }
-
-        const bool use_ts = (caps_.timestamps_supported && query_pool_ != kNullVkHandle);
-        std::int32_t rc = ops_->record_compute_dispatch(
-            cmd_buf_, query_pool_, use_ts, pipeline, pipeline_layout_, desc_set_ab_, desc_set_ba_, params);
-        if (rc != kVkSuccess) {
-            return handle_vk_failure(rc, "recordComputeCommandBuffer", "Failed to record compute commands", fallback_method);
-        }
-
-        rc = ops_->reset_fence(device_, fence_);
-        if (rc != kVkSuccess) {
-            return handle_vk_failure(rc, "vkResetFences", "Failed to reset compute fence", fallback_method);
-        }
-
-        const std::uint64_t t_submit = ops_->monotonic_now_ns();
-        rc = ops_->queue_submit(queue_, cmd_buf_, fence_);
-        if (rc != kVkSuccess) {
-            return handle_vk_failure(rc, "vkQueueSubmit", "Compute vkQueueSubmit failed", fallback_method);
-        }
-
-        compute_pending_ = true;
-        bool was_cancelled = false;
-        const std::uint64_t bounded_timeout_ns =
-            std::min<std::uint64_t>(params.fence_timeout_ns, 500'000'000ULL);
-        const std::int32_t wait_rc =
-            wait_fence_handle(fence_, compute_pending_, bounded_timeout_ns, cancel_flag, was_cancelled);
-        const std::uint64_t t_fence = ops_->monotonic_now_ns();
-
-        if (wait_rc == kVkTimeout) {
-            if (was_cancelled) {
-                return make_cancelled_dispatch(params.test_id, fallback_method);
-            }
-            return GpuDispatchResult{
-                false,
-                kVkTimeout,
-                false,
-                true,
-                false,
-                fallback_method,
-                0ULL,
-                VulkanErrorRecord{
-                    "vulkan",
-                    kVkTimeout,
-                    format_vk_result(kVkTimeout),
-                    "GPU fence wait exceeded bounded timeout",
-                    params.test_id,
-                },
-                false,
-                0ULL,
-                std::nullopt,
-                false,
-                total_device_allocated_bytes(),
-                total_host_visible_allocated_bytes(),
-            };
-        }
-        if (wait_rc != kVkSuccess) {
-            return handle_vk_failure(wait_rc, "vkWaitForFences", "Compute fence wait failed", fallback_method);
-        }
-
-        std::uint64_t duration_ns = (t_fence > t_submit) ? (t_fence - t_submit) : 0ULL;
-        std::string used_method = "wall_clock_fence";
-
-        if (use_ts) {
-            std::uint64_t ts_start = 0ULL;
-            std::uint64_t ts_end = 0ULL;
-            const std::int32_t qrc =
-                ops_->get_timestamp_query_results(device_, query_pool_, ts_start, ts_end);
-            if (qrc == kVkErrorDeviceLost) {
-                return handle_vk_failure(qrc, "vkGetQueryPoolResults", "Device lost reading compute timestamps", "vk_timestamp");
-            }
-            if (qrc == kVkSuccess) {
-                const auto ts_ns = compute_vulkan_timestamp_delta_ns(
-                    ts_start, ts_end, caps_.timestamp_valid_bits, caps_.timestamp_period_ns);
-                if (ts_ns.has_value()) {
-                    duration_ns = *ts_ns;
-                    used_method = "vk_timestamp";
-                }
-            }
-        }
-
-        const std::uint32_t passes = (params.passes == 0U) ? 1U : params.passes;
-        const VkHandle final_buf = ((passes % 2U) == 1U) ? buf_b_ : buf_a_;
-        if (const auto err = download_output(final_buf, output_bytes, buf_size)) {
-            return make_compute_err_result(*err, used_method, required_bytes);
-        }
-
-        return GpuDispatchResult{
-            true,
-            kVkSuccess,
-            false,
-            false,
-            false,
-            used_method,
-            duration_ns,
-            std::nullopt,
-            false,
-            0ULL,
-            std::nullopt,
-            false,
-            total_device_allocated_bytes(),
-            total_host_visible_allocated_bytes(),
-        };
-    }
-
-    GpuGraphicsResult execute_graphics(const GpuGraphicsParams& params,
-                                       std::vector<std::uint8_t>& out_rgba_bytes,
-                                       const std::atomic<bool>& cancel_flag) override {
-        out_rgba_bytes.clear();
-        const bool is_draw_sub = (params.kind == GpuGraphicsWorkloadKind::DrawSubmission);
-        const std::string default_method =
-            is_draw_sub ? "cpu_submission"
-                        : (caps_.graphics_timestamps_supported ? "vk_timestamp" : "wall_clock_fence");
-
-        auto make_gfx_err = [&](std::int32_t rc,
-                                const char* ctx,
-                                const std::string& reason,
-                                bool unsupported = false,
-                                bool oom = false,
-                                bool cancelled = false) {
-            if (rc == kVkErrorDeviceLost) {
-                device_lost_.store(true, std::memory_order_release);
-            }
-            GpuGraphicsResult r{};
-            r.ok = false;
-            r.vk_result = rc;
-            r.device_lost = (rc == kVkErrorDeviceLost);
-            r.timed_out = (!cancelled && rc == kVkTimeout);
-            r.cancelled = cancelled;
-            r.unsupported = unsupported;
-            r.insufficient_memory = oom || is_vulkan_oom_result(rc);
-            r.required_bytes = params.required_bytes;
-            r.timing_method = default_method;
-            r.color_format = "R8G8B8A8_UNORM";
-            r.depth_format = is_draw_sub ? "NONE" : depth_format_name(depth_format_);
-            r.sample_count_msaa = 1U;
-            r.device_allocated_bytes = total_device_allocated_bytes();
-            r.host_visible_allocated_bytes = total_host_visible_allocated_bytes();
-            r.error = VulkanErrorRecord{
-                "vulkan",
-                rc,
-                format_vk_result(rc),
-                reason,
-                ctx != nullptr ? ctx : "",
-            };
-            return r;
-        };
-
-        if (!caps_.available) {
-            GpuGraphicsResult r{};
-            r.ok = false;
-            r.vk_result = (caps_.init_result != 0) ? caps_.init_result : kVkErrorInitializationFailed;
-            r.unsupported = true;
-            r.timing_method = is_draw_sub ? "cpu_submission" : "wall_clock_fence";
-            r.depth_format = is_draw_sub ? "NONE" : depth_format_name(depth_format_);
-            r.error = init_error_;
-            return r;
-        }
-
-        if (device_lost_.load(std::memory_order_acquire)) {
-            return make_gfx_err(kVkErrorDeviceLost, "vkDevice", "Previous Vulkan device loss");
-        }
-
-        if (const std::int32_t pending = poll_pending_submissions(); pending != kVkSuccess) {
-            return make_gfx_err(
-                pending, "vkGetFenceStatus", "Previous Vulkan submission is still pending or failed");
-        }
-
-        if (!caps_.selected_graphics_queue_family.has_value()) {
-            return make_gfx_err(
-                kVkErrorInitializationFailed,
-                "queueFamily",
-                "No Vulkan graphics queue family available",
-                true);
-        }
-
-        if (params.width == 0U || params.height == 0U) {
-            return make_gfx_err(kVkErrorInitializationFailed, "renderTarget", "Zero render target dimensions");
-        }
-
-        if (!initialized_) {
-            std::uint64_t avail_bytes = 0ULL;
-            if (!check_vulkan_device_memory_budget(caps_, params.required_bytes, avail_bytes)) {
-                auto r = make_gfx_err(
-                    kVkErrorOutOfDeviceMemory,
-                    "memoryBudget",
-                    "Fixed offscreen render target exceeds Vulkan device heap budget",
-                    false,
-                    true);
-                r.available_bytes = avail_bytes;
-                return r;
-            }
-        }
-
-        if (const auto err = ensure_initialized()) {
-            return make_gfx_err(err->vk_result, err->context.c_str(), err->reason);
-        }
-
-        if (const auto err = ensure_graphics_initialized()) {
-            release_graphics_init();
-            return make_gfx_err(err->vk_result, err->context.c_str(), err->reason);
-        }
-
-        if (cancel_flag.load(std::memory_order_acquire)) {
-            return make_gfx_err(
-                kVkTimeout, "cancel", "Cancelled before graphics target setup", false, false, true);
-        }
-
-        if (rt_width_ != params.width || rt_height_ != params.height || gfx_fb_ == kNullVkHandle) {
-            std::uint64_t avail_bytes = 0ULL;
-            if (!check_live_memory_budget(params.required_bytes,
-                                          gfx_rt_device_bytes_ + gfx_rt_host_bytes_,
-                                          /*can_evict_compute=*/true,
-                                          /*can_evict_gfx=*/false,
-                                          avail_bytes)) {
-                auto r = make_gfx_err(
-                    kVkErrorOutOfDeviceMemory,
-                    "memoryBudget",
-                    "Fixed offscreen render target exceeds Vulkan device heap budget",
-                    false,
-                    true);
-                r.available_bytes = avail_bytes;
-                return r;
-            }
-            if (auto err = ensure_render_targets(params.width, params.height)) {
-                if (is_vulkan_oom_result(err->vk_result) && !compute_pending_ &&
-                    buffer_capacity_ > 0ULL) {
-                    release_buffers();
-                    err = ensure_render_targets(params.width, params.height);
-                }
-                if (err) {
-                    auto r = make_gfx_err(
-                        err->vk_result,
-                        err->context.c_str(),
-                        err->reason,
-                        false,
-                        is_vulkan_oom_result(err->vk_result));
-                    if (r.insufficient_memory) {
-                        r.available_bytes = reported_device_local_available();
-                    }
-                    return r;
-                }
-            }
-        }
-
-        if (auto err = ensure_graphics_assets()) {
-            if (is_vulkan_oom_result(err->vk_result) && !compute_pending_ &&
-                buffer_capacity_ > 0ULL) {
-                release_buffers();
-                err = ensure_graphics_assets();
-            }
-            if (err) {
-                auto r = make_gfx_err(
-                    err->vk_result,
-                    err->context.c_str(),
-                    err->reason,
-                    false,
-                    is_vulkan_oom_result(err->vk_result));
-                if (r.insufficient_memory) {
-                    r.available_bytes = reported_device_local_available();
-                }
-                return r;
-            }
-        }
-
-        VkHandle pipeline = kNullVkHandle;
-        if (const auto err = ensure_graphics_pipeline(params, pipeline)) {
-            return make_gfx_err(err->vk_result, err->context.c_str(), err->reason);
-        }
-
-        if (cancel_flag.load(std::memory_order_acquire)) {
-            return make_gfx_err(
-                kVkTimeout, "cancel", "Cancelled before graphics frame submission", false, false, true);
-        }
-
-        const std::uint32_t frames = (params.frames_per_slice == 0U) ? 1U : params.frames_per_slice;
-        const bool use_ts =
-            !is_draw_sub && caps_.graphics_timestamps_supported && gfx_query_pool_ != kNullVkHandle;
-
-        GpuGraphicsResult result{};
-        result.color_format = "R8G8B8A8_UNORM";
-        result.depth_format = is_draw_sub ? "NONE" : depth_format_name(depth_format_);
-        result.sample_count_msaa = 1U;
-        result.timing_method = is_draw_sub ? "cpu_submission" : (use_ts ? "vk_timestamp" : "wall_clock_fence");
-        result.frame_gpu_ns.reserve(frames);
-        result.frame_cpu_submit_ns.reserve(frames);
-        result.frame_cpu_record_ns.reserve(frames);
-        result.frame_cpu_queue_submit_ns.reserve(frames);
-
-        std::vector<std::uint64_t> wall_frame_ns;
-        wall_frame_ns.reserve(frames);
-        const std::uint64_t per_submit_timeout_ns =
-            std::min<std::uint64_t>(params.fence_timeout_ns, 500'000'000ULL);
-
-        VkHandle vbo = kNullVkHandle;
-        VkHandle ibo = kNullVkHandle;
-        std::uint32_t index_count = 0U;
-        switch (params.kind) {
-            case GpuGraphicsWorkloadKind::GeometryThroughput:
-                vbo = grid_vbo_;
-                ibo = grid_ibo_;
-                index_count = grid_index_count_;
-                break;
-            case GpuGraphicsWorkloadKind::FillRate:
-            case GpuGraphicsWorkloadKind::TextureSampling:
-                vbo = quad_vbo_;
-                ibo = quad_ibo_;
-                index_count = quad_index_count_;
-                break;
-            case GpuGraphicsWorkloadKind::TechnicalPbr:
-                vbo = sphere_vbo_;
-                ibo = sphere_ibo_;
-                index_count = sphere_index_count_;
-                break;
-            case GpuGraphicsWorkloadKind::DrawSubmission:
-                break;
-        }
-
-        for (std::uint32_t frame_idx = 0U; frame_idx < frames; ++frame_idx) {
-            if (cancel_flag.load(std::memory_order_acquire)) {
-                return make_gfx_err(
-                    kVkTimeout, "cancel", "Cancelled during graphics slice", false, false, true);
-            }
-
-            const std::uint64_t t_cpu0 = ops_->monotonic_now_ns();
-            std::int32_t rc = ops_->record_graphics_frame(
-                gfx_cmd_buf_,
-                gfx_query_pool_,
-                use_ts,
-                gfx_render_pass_,
-                gfx_fb_,
-                pipeline,
-                gfx_pipe_layout_plain_,
-                gfx_pipe_layout_tex_,
-                gfx_tex_desc_set_,
-                vbo,
-                ibo,
-                index_count,
-                params,
-                frame_idx);
-            if (rc != kVkSuccess) {
-                return make_gfx_err(rc, "recordGraphicsFrame", "Failed to record graphics frame commands");
-            }
-
-            rc = ops_->reset_fence(device_, gfx_fence_);
-            if (rc != kVkSuccess) {
-                return make_gfx_err(rc, "vkResetFences", "Failed to reset graphics fence");
-            }
-
-            const std::uint64_t t_submit = ops_->monotonic_now_ns();
-            rc = ops_->queue_submit(gfx_queue_, gfx_cmd_buf_, gfx_fence_);
-            const std::uint64_t t_cpu1 = ops_->monotonic_now_ns();
-            if (rc != kVkSuccess) {
-                return make_gfx_err(rc, "vkQueueSubmit", "Graphics vkQueueSubmit failed");
-            }
-            gfx_pending_ = true;
-
-            const std::uint64_t cpu_record_ns = (t_submit > t_cpu0) ? (t_submit - t_cpu0) : 0ULL;
-            const std::uint64_t cpu_queue_submit_ns = (t_cpu1 > t_submit) ? (t_cpu1 - t_submit) : 0ULL;
-            const std::uint64_t cpu_submit_ns = (t_cpu1 > t_cpu0) ? (t_cpu1 - t_cpu0) : 0ULL;
-
-            bool was_cancelled = false;
-            const std::int32_t wait_rc = wait_fence_handle(
-                gfx_fence_, gfx_pending_, per_submit_timeout_ns, cancel_flag, was_cancelled);
-            const std::uint64_t t_fence = ops_->monotonic_now_ns();
-            if (wait_rc == kVkTimeout) {
-                if (was_cancelled) {
-                    return make_gfx_err(
-                        kVkTimeout,
-                        "cancel",
-                        "Graphics slice cancelled during fence wait",
-                        false,
-                        false,
-                        true);
-                }
-                return make_gfx_err(kVkTimeout, "vkWaitForFences", "Graphics fence wait timed out");
-            }
-            if (wait_rc != kVkSuccess) {
-                return make_gfx_err(wait_rc, "vkWaitForFences", "Graphics fence wait failed");
-            }
-
-            std::uint64_t gpu_ns = (t_fence > t_submit) ? (t_fence - t_submit) : 0ULL;
-            wall_frame_ns.push_back(gpu_ns);
-            std::string frame_method = "wall_clock_fence";
-            if (use_ts) {
-                std::uint64_t ts_start = 0ULL;
-                std::uint64_t ts_end = 0ULL;
-                const std::int32_t qrc =
-                    ops_->get_timestamp_query_results(device_, gfx_query_pool_, ts_start, ts_end);
-                if (qrc == kVkErrorDeviceLost) {
-                    return make_gfx_err(
-                        qrc, "vkGetQueryPoolResults", "Device lost reading graphics timestamps");
-                }
-                if (qrc == kVkSuccess) {
-                    const auto ts_ns = compute_vulkan_timestamp_delta_ns(
-                        ts_start, ts_end, caps_.graphics_timestamp_valid_bits, caps_.timestamp_period_ns);
-                    if (ts_ns.has_value()) {
-                        gpu_ns = *ts_ns;
-                        frame_method = "vk_timestamp";
-                    }
-                }
-            }
-
-            if (!is_draw_sub) {
-                result.timing_method = merge_gpu_timing_methods(result.timing_method, frame_method);
-            }
-            result.frame_gpu_ns.push_back(gpu_ns);
-            result.frame_cpu_submit_ns.push_back(cpu_submit_ns);
-            result.frame_cpu_record_ns.push_back(cpu_record_ns);
-            result.frame_cpu_queue_submit_ns.push_back(cpu_queue_submit_ns);
-            result.total_cpu_submit_ns += cpu_submit_ns;
-            result.total_cpu_record_ns += cpu_record_ns;
-            result.total_cpu_queue_submit_ns += cpu_queue_submit_ns;
-        }
-
-        if (!is_draw_sub && result.timing_method == "wall_clock_fence") {
-            result.frame_gpu_ns = std::move(wall_frame_ns);
-        }
-        for (const auto duration : result.frame_gpu_ns) {
-            result.total_gpu_ns += duration;
-        }
-
-        if (const auto err = download_color_image(params.width, params.height, out_rgba_bytes)) {
-            return make_gfx_err(err->vk_result, err->context.c_str(), err->reason);
-        }
-
-        result.ok = true;
-        result.vk_result = kVkSuccess;
-        result.device_allocated_bytes = total_device_allocated_bytes();
-        result.host_visible_allocated_bytes = total_host_visible_allocated_bytes();
-        return result;
-    }
+#include "detail/vulkan_compute_pipeline.inc"
+#include "detail/vulkan_graphics_pipeline.inc"
 
 private:
     VulkanCapabilityReport caps_;
@@ -703,6 +166,13 @@ private:
     VkHandle gfx_cmd_buf_{kNullVkHandle};
     VkHandle gfx_fence_{kNullVkHandle};
     VkHandle gfx_query_pool_{kNullVkHandle};
+    bool upload_batch_open_{false};
+    std::vector<VulkanTransferCopy> upload_batch_copies_{};
+    std::vector<DeferredStagingBuffer> upload_batch_staging_{};
+    std::vector<VkHandle> frame_cmds_{};
+    std::vector<VkHandle> frame_fences_{};
+    std::vector<VkHandle> frame_query_pools_{};
+    VkHandle gfx_pending_fence_{kNullVkHandle};
     VulkanDepthFormat depth_format_{VulkanDepthFormat::D32Sfloat};
 
     std::uint32_t rt_width_{0U};
@@ -762,1352 +232,11 @@ private:
     VkHandle mod_draw_v_{kNullVkHandle}, mod_draw_f_{kNullVkHandle};
     VkHandle pipe_draw_{kNullVkHandle};
 
-    std::uint64_t total_device_allocated_bytes() const noexcept {
-        return compute_device_bytes_ + gfx_rt_device_bytes_ + gfx_assets_device_bytes_;
-    }
 
-    std::uint64_t total_host_visible_allocated_bytes() const noexcept {
-        std::uint64_t total = compute_host_bytes_ + gfx_rt_host_bytes_;
-        for (const auto& d : deferred_compute_staging_) {
-            total += d.bytes;
-        }
-        for (const auto& d : deferred_gfx_staging_) {
-            total += d.bytes;
-        }
-        return total;
-    }
+#include "detail/vulkan_error.inc"
+#include "detail/vulkan_memory.inc"
+#include "detail/vulkan_command_stream.inc"
 
-    std::optional<std::uint64_t> reported_device_local_available() const noexcept {
-        const bool reported = std::any_of(
-            caps_.memory_heaps.begin(),
-            caps_.memory_heaps.end(),
-            [](const auto& heap) { return heap.is_device_local && heap.budget_bytes.has_value(); });
-        if (reported) {
-            std::uint64_t available = 0ULL;
-            (void)check_vulkan_device_memory_budget(caps_, 1ULL, available);
-            return available;
-        }
-        return std::nullopt;
-    }
-
-    std::optional<std::uint64_t> query_live_device_local_available() const {
-        if (phys_device_ != kNullVkHandle && caps_.memory_budget_ext_supported && ops_) {
-            std::vector<VulkanMemoryHeapInfo> live_heaps;
-            if (ops_->query_device_memory_budget(phys_device_, true, live_heaps) == kVkSuccess &&
-                !live_heaps.empty()) {
-                VulkanCapabilityReport tmp = caps_;
-                tmp.memory_heaps = std::move(live_heaps);
-                std::uint64_t avail = 0ULL;
-                (void)check_vulkan_device_memory_budget(tmp, 1ULL, avail);
-                const bool has_budget = std::any_of(
-                    tmp.memory_heaps.begin(),
-                    tmp.memory_heaps.end(),
-                    [](const auto& h) { return h.is_device_local && h.budget_bytes.has_value(); });
-                if (has_budget) {
-                    return avail;
-                }
-            }
-        }
-        return reported_device_local_available();
-    }
-
-    bool check_live_memory_budget(std::uint64_t required_bytes,
-                                  std::uint64_t reusable_bytes,
-                                  bool can_evict_compute,
-                                  bool can_evict_gfx,
-                                  std::uint64_t& out_available_bytes) {
-        out_available_bytes = 0ULL;
-        if (required_bytes == 0ULL) {
-            return true;
-        }
-        auto avail_opt = query_live_device_local_available();
-        if (!avail_opt.has_value()) {
-            return true;
-        }
-        out_available_bytes = *avail_opt;
-        constexpr auto kMaxU64 = std::numeric_limits<std::uint64_t>::max();
-        const std::uint64_t effective =
-            (reusable_bytes > kMaxU64 - out_available_bytes)
-                ? kMaxU64
-                : (out_available_bytes + reusable_bytes);
-        if (effective >= required_bytes) {
-            return true;
-        }
-        if (can_evict_gfx && !gfx_pending_ && (rt_width_ > 0U || gfx_assets_ready_)) {
-            release_render_targets();
-            release_graphics_assets();
-            avail_opt = query_live_device_local_available();
-            if (!avail_opt.has_value()) {
-                return true;
-            }
-            out_available_bytes = *avail_opt;
-            const std::uint64_t effective2 =
-                (reusable_bytes > kMaxU64 - out_available_bytes)
-                    ? kMaxU64
-                    : (out_available_bytes + reusable_bytes);
-            if (effective2 >= required_bytes) {
-                return true;
-            }
-        }
-        if (can_evict_compute && !compute_pending_ && buffer_capacity_ > 0ULL) {
-            release_buffers();
-            avail_opt = query_live_device_local_available();
-            if (!avail_opt.has_value()) {
-                return true;
-            }
-            out_available_bytes = *avail_opt;
-            const std::uint64_t effective2 =
-                (reusable_bytes > kMaxU64 - out_available_bytes)
-                    ? kMaxU64
-                    : (out_available_bytes + reusable_bytes);
-            if (effective2 >= required_bytes) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    GpuDispatchResult make_unavailable_dispatch(const std::string& timing_method) const {
-        return GpuDispatchResult{
-            false,
-            (caps_.init_result != 0) ? caps_.init_result : kVkErrorInitializationFailed,
-            false,
-            false,
-            true,
-            timing_method,
-            0ULL,
-            init_error_,
-        };
-    }
-
-    GpuDispatchResult make_device_lost_dispatch(const std::string& reason) const {
-        return GpuDispatchResult{
-            false,
-            kVkErrorDeviceLost,
-            true,
-            false,
-            false,
-            caps_.timestamps_supported ? "vk_timestamp" : "wall_clock_fence",
-            0ULL,
-            VulkanErrorRecord{
-                "vulkan",
-                kVkErrorDeviceLost,
-                format_vk_result(kVkErrorDeviceLost),
-                reason,
-                "vkDevice",
-            },
-            false,
-            0ULL,
-            std::nullopt,
-            false,
-            total_device_allocated_bytes(),
-            total_host_visible_allocated_bytes(),
-        };
-    }
-
-    GpuDispatchResult make_unsupported_dispatch(std::int32_t rc,
-                                                const std::string& reason,
-                                                const std::string& context,
-                                                const std::string& timing_method) const {
-        return GpuDispatchResult{
-            false,
-            rc,
-            false,
-            false,
-            true,
-            timing_method,
-            0ULL,
-            VulkanErrorRecord{"vulkan", rc, format_vk_result(rc), reason, context},
-        };
-    }
-
-    GpuDispatchResult make_cancelled_dispatch(const std::string& context,
-                                              const std::string& timing_method) const {
-        return GpuDispatchResult{
-            false,
-            kVkTimeout,
-            false,
-            false,
-            false,
-            timing_method,
-            0ULL,
-            VulkanErrorRecord{
-                "vulkan",
-                kVkTimeout,
-                format_vk_result(kVkTimeout),
-                "Cancelled during compute execution",
-                context,
-            },
-            false,
-            0ULL,
-            std::nullopt,
-            true,
-            total_device_allocated_bytes(),
-            total_host_visible_allocated_bytes(),
-        };
-    }
-
-    GpuDispatchResult make_compute_oom_result(std::int32_t rc,
-                                              const char* context,
-                                              const std::string& reason,
-                                              std::uint64_t required_bytes,
-                                              std::optional<std::uint64_t> avail_bytes,
-                                              const std::string& timing_method) const {
-        return GpuDispatchResult{
-            false,
-            rc,
-            false,
-            false,
-            false,
-            timing_method,
-            0ULL,
-            VulkanErrorRecord{
-                "vulkan",
-                rc,
-                format_vk_result(rc),
-                reason,
-                context,
-            },
-            true,
-            required_bytes,
-            avail_bytes,
-            false,
-            total_device_allocated_bytes(),
-            total_host_visible_allocated_bytes(),
-        };
-    }
-
-    GpuDispatchResult make_compute_err_result(const VulkanErrorRecord& err,
-                                              const std::string& timing_method,
-                                              std::uint64_t required_bytes) const {
-        const bool oom = is_vulkan_oom_result(err.vk_result);
-        return GpuDispatchResult{
-            false,
-            err.vk_result,
-            err.vk_result == kVkErrorDeviceLost,
-            err.vk_result == kVkTimeout,
-            false,
-            timing_method,
-            0ULL,
-            err,
-            oom,
-            oom ? required_bytes : 0ULL,
-            oom ? reported_device_local_available() : std::nullopt,
-            false,
-            total_device_allocated_bytes(),
-            total_host_visible_allocated_bytes(),
-        };
-    }
-
-    GpuDispatchResult handle_vk_failure(std::int32_t rc,
-                                        const char* context,
-                                        const std::string& reason,
-                                        const std::string& timing_method) {
-        if (rc == kVkErrorDeviceLost) {
-            device_lost_.store(true, std::memory_order_release);
-        }
-        const bool oom = is_vulkan_oom_result(rc);
-        return GpuDispatchResult{
-            false,
-            rc,
-            rc == kVkErrorDeviceLost,
-            rc == kVkTimeout,
-            false,
-            timing_method,
-            0ULL,
-            VulkanErrorRecord{
-                "vulkan",
-                rc,
-                format_vk_result(rc),
-                reason,
-                context != nullptr ? context : "",
-            },
-            oom,
-            0ULL,
-            oom ? reported_device_local_available() : std::nullopt,
-            false,
-            total_device_allocated_bytes(),
-            total_host_visible_allocated_bytes(),
-        };
-    }
-
-    std::optional<VulkanErrorRecord> make_err(std::int32_t rc,
-                                              const char* ctx,
-                                              const std::string& reason) {
-        if (rc == kVkErrorDeviceLost) {
-            device_lost_.store(true, std::memory_order_release);
-        }
-        return VulkanErrorRecord{
-            "vulkan",
-            rc,
-            format_vk_result(rc),
-            reason,
-            ctx != nullptr ? ctx : "",
-        };
-    }
-
-    void drain_deferred_staging(std::vector<DeferredStagingBuffer>& list) {
-        if (device_ == kNullVkHandle || !ops_) {
-            list.clear();
-            return;
-        }
-        for (const auto& entry : list) {
-            if (entry.buffer != kNullVkHandle) {
-                ops_->destroy_buffer(device_, entry.buffer);
-            }
-            if (entry.memory != kNullVkHandle) {
-                ops_->free_memory(device_, entry.memory);
-            }
-        }
-        list.clear();
-    }
-
-    void release_upload_staging(VkHandle buffer,
-                                VkHandle memory,
-                                std::uint64_t bytes,
-                                bool is_gfx) {
-        if (buffer == kNullVkHandle && memory == kNullVkHandle) {
-            return;
-        }
-        const bool pending = is_gfx ? gfx_pending_ : compute_pending_;
-        if (pending) {
-            auto& vec = is_gfx ? deferred_gfx_staging_ : deferred_compute_staging_;
-            vec.push_back(DeferredStagingBuffer{buffer, memory, bytes});
-        } else {
-            if (buffer != kNullVkHandle) {
-                ops_->destroy_buffer(device_, buffer);
-            }
-            if (memory != kNullVkHandle) {
-                ops_->free_memory(device_, memory);
-            }
-        }
-    }
-
-    std::int32_t poll_pending_submissions() {
-        if (device_ == kNullVkHandle) {
-            return kVkSuccess;
-        }
-        if (compute_pending_) {
-            const std::int32_t st = ops_->get_fence_status(device_, fence_);
-            if (st == kVkSuccess || st == kVkErrorDeviceLost) {
-                if (st == kVkErrorDeviceLost) {
-                    device_lost_.store(true, std::memory_order_release);
-                }
-                compute_pending_ = false;
-                drain_deferred_staging(deferred_compute_staging_);
-                if (release_compute_buffers_when_idle_) {
-                    release_buffers();
-                }
-                if (st == kVkErrorDeviceLost) {
-                    return kVkErrorDeviceLost;
-                }
-            } else if (st == kVkNotReady) {
-                return kVkTimeout;
-            } else {
-                return st;
-            }
-        }
-
-        if (gfx_pending_) {
-            const std::int32_t st = ops_->get_fence_status(device_, gfx_fence_);
-            if (st == kVkSuccess || st == kVkErrorDeviceLost) {
-                if (st == kVkErrorDeviceLost) {
-                    device_lost_.store(true, std::memory_order_release);
-                }
-                gfx_pending_ = false;
-                drain_deferred_staging(deferred_gfx_staging_);
-                if (release_gfx_targets_when_idle_) {
-                    release_render_targets();
-                }
-                if (release_gfx_assets_when_idle_) {
-                    release_graphics_assets();
-                }
-                if (st == kVkErrorDeviceLost) {
-                    return kVkErrorDeviceLost;
-                }
-            } else if (st == kVkNotReady) {
-                return kVkTimeout;
-            } else {
-                return st;
-            }
-        }
-
-        return kVkSuccess;
-    }
-
-    std::int32_t wait_fence_handle(VkHandle target_fence,
-                                   bool& pending_flag,
-                                   std::uint64_t timeout_ns,
-                                   const std::atomic<bool>& cancel_flag,
-                                   bool& out_cancelled) {
-        out_cancelled = false;
-        constexpr std::uint64_t kStepNs = 50'000'000ULL;
-        const std::uint64_t start = ops_->monotonic_now_ns();
-        while (true) {
-            if (cancel_flag.load(std::memory_order_acquire)) {
-                const std::int32_t rc = ops_->wait_for_fence(device_, target_fence, 0ULL);
-                if (rc == kVkSuccess || rc == kVkErrorDeviceLost) {
-                    pending_flag = false;
-                    if (rc == kVkErrorDeviceLost) {
-                        device_lost_.store(true, std::memory_order_release);
-                    }
-                    return rc;
-                }
-                out_cancelled = true;
-                return kVkTimeout;
-            }
-
-            const std::uint64_t now = ops_->monotonic_now_ns();
-            const std::uint64_t elapsed = (now > start) ? (now - start) : 0ULL;
-            const std::uint64_t remaining = (elapsed < timeout_ns) ? (timeout_ns - elapsed) : 0ULL;
-            const std::uint64_t wait_ns = std::min<std::uint64_t>(remaining, kStepNs);
-            const std::int32_t rc = ops_->wait_for_fence(device_, target_fence, wait_ns);
-            if (rc != kVkTimeout) {
-                if (rc == kVkSuccess || rc == kVkErrorDeviceLost) {
-                    pending_flag = false;
-                    if (rc == kVkErrorDeviceLost) {
-                        device_lost_.store(true, std::memory_order_release);
-                    }
-                }
-                return rc;
-            }
-            if (remaining <= wait_ns || wait_ns == 0ULL) {
-                return kVkTimeout;
-            }
-        }
-    }
-
-    std::optional<VulkanErrorRecord> ensure_initialized() {
-        if (initialized_) {
-            return std::nullopt;
-        }
-        if (!caps_.selected_compute_queue_family.has_value() &&
-            !caps_.selected_graphics_queue_family.has_value()) {
-            return make_err(
-                kVkErrorInitializationFailed,
-                "queueFamily",
-                "No compute or graphics queue family available");
-        }
-
-        std::uint32_t inst_ver = 0U;
-        std::int32_t rc = ops_->create_instance(inst_ver, instance_);
-        if (rc != kVkSuccess) {
-            cleanup();
-            return make_err(rc, "vkCreateInstance", "Failed to create offscreen VkInstance");
-        }
-
-        rc = ops_->enumerate_first_physical_device(instance_, phys_device_);
-        if (rc != kVkSuccess || phys_device_ == kNullVkHandle) {
-            cleanup();
-            return make_err(
-                (rc != kVkSuccess) ? rc : kVkErrorInitializationFailed,
-                "vkEnumeratePhysicalDevices",
-                "No physical devices available");
-        }
-
-        std::vector<std::uint32_t> q_families;
-        if (caps_.selected_compute_queue_family.has_value()) {
-            q_families.push_back(*caps_.selected_compute_queue_family);
-        }
-        if (caps_.selected_graphics_queue_family.has_value()) {
-            const std::uint32_t gqf = *caps_.selected_graphics_queue_family;
-            if (std::find(q_families.begin(), q_families.end(), gqf) == q_families.end()) {
-                q_families.push_back(gqf);
-            }
-        }
-
-        const bool enable_fp16 =
-            caps_.features.shader_float16 && caps_.features.storage_buffer_16bit_access;
-        rc = ops_->create_device(
-            phys_device_, q_families, enable_fp16, caps_.device_api_version, device_);
-        if (rc != kVkSuccess) {
-            cleanup();
-            return make_err(rc, "vkCreateDevice", "Failed to create Vulkan logical device");
-        }
-
-        if (caps_.selected_graphics_queue_family.has_value()) {
-            ops_->get_device_queue(device_, *caps_.selected_graphics_queue_family, gfx_queue_);
-        }
-
-        if (caps_.selected_compute_queue_family.has_value()) {
-            ops_->get_device_queue(device_, *caps_.selected_compute_queue_family, queue_);
-
-            rc = ops_->create_command_pool(device_, *caps_.selected_compute_queue_family, cmd_pool_);
-            if (rc != kVkSuccess) {
-                cleanup();
-                return make_err(rc, "vkCreateCommandPool", "Failed to create command pool");
-            }
-
-            rc = ops_->allocate_command_buffer(device_, cmd_pool_, cmd_buf_);
-            if (rc != kVkSuccess) {
-                cleanup();
-                return make_err(rc, "vkAllocateCommandBuffers", "Failed to allocate command buffer");
-            }
-
-            rc = ops_->create_fence(device_, fence_);
-            if (rc != kVkSuccess) {
-                cleanup();
-                return make_err(rc, "vkCreateFence", "Failed to create fence");
-            }
-
-            if (caps_.timestamps_supported) {
-                rc = ops_->create_timestamp_query_pool(device_, 2U, query_pool_);
-                if (rc != kVkSuccess) {
-                    query_pool_ = kNullVkHandle;
-                    caps_.timestamps_supported = false;
-                    caps_.recommended_timing_method = "wall_clock_fence";
-                }
-            }
-
-            rc = ops_->create_compute_descriptor_set_layout(device_, desc_layout_);
-            if (rc != kVkSuccess) {
-                cleanup();
-                return make_err(rc, "vkCreateDescriptorSetLayout", "Failed to create descriptor set layout");
-            }
-
-            rc = ops_->create_compute_pipeline_layout(
-                device_, desc_layout_, sizeof(PushConstants), pipeline_layout_);
-            if (rc != kVkSuccess) {
-                cleanup();
-                return make_err(rc, "vkCreatePipelineLayout", "Failed to create pipeline layout");
-            }
-
-            rc = ops_->create_compute_descriptor_pool_and_sets(
-                device_, desc_layout_, desc_pool_, desc_set_ab_, desc_set_ba_);
-            if (rc != kVkSuccess) {
-                cleanup();
-                return make_err(rc, "vkAllocateDescriptorSets", "Failed to allocate compute descriptor sets");
-            }
-        }
-
-        initialized_ = true;
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> ensure_pipeline(const GpuDispatchParams& params,
-                                                     VkHandle& out_pipeline) {
-        VkHandle* mod_ptr = nullptr;
-        VkHandle* pipe_ptr = nullptr;
-        switch (params.kernel) {
-            case GpuKernelKind::Fp32Fma:
-                mod_ptr = &mod_fp32_;
-                pipe_ptr = &pipe_fp32_;
-                break;
-            case GpuKernelKind::Fp16Fma:
-                mod_ptr = &mod_fp16_;
-                pipe_ptr = &pipe_fp16_;
-                break;
-            case GpuKernelKind::BufferBandwidth:
-                mod_ptr = &mod_bw_;
-                pipe_ptr = &pipe_bw_;
-                break;
-        }
-        if (*pipe_ptr != kNullVkHandle) {
-            out_pipeline = *pipe_ptr;
-            return std::nullopt;
-        }
-        if (*mod_ptr == kNullVkHandle) {
-            if (params.spirv_words == nullptr || params.spirv_word_count == 0U) {
-                return make_err(kVkErrorInitializationFailed, "shaderModule", "Missing SPIR-V binary");
-            }
-            const std::int32_t rc = ops_->create_shader_module(
-                device_, params.spirv_words, params.spirv_word_count, *mod_ptr);
-            if (rc != kVkSuccess) {
-                *mod_ptr = kNullVkHandle;
-                return make_err(rc, "vkCreateShaderModule", "Failed to create SPIR-V shader module");
-            }
-        }
-
-        const std::int32_t rc =
-            ops_->create_compute_pipeline(device_, pipeline_layout_, *mod_ptr, *pipe_ptr);
-        if (rc != kVkSuccess) {
-            *pipe_ptr = kNullVkHandle;
-            return make_err(rc, "vkCreateComputePipelines", "Failed to create compute pipeline");
-        }
-        out_pipeline = *pipe_ptr;
-        return std::nullopt;
-    }
-
-    void release_buffers() {
-        if (compute_pending_) {
-            release_compute_buffers_when_idle_ = true;
-            return;
-        }
-        release_compute_buffers_when_idle_ = false;
-        if (device_ == kNullVkHandle) {
-            return;
-        }
-        if (buf_a_ != kNullVkHandle) { ops_->destroy_buffer(device_, buf_a_); buf_a_ = kNullVkHandle; }
-        if (mem_a_ != kNullVkHandle) { ops_->free_memory(device_, mem_a_); mem_a_ = kNullVkHandle; }
-        if (buf_b_ != kNullVkHandle) { ops_->destroy_buffer(device_, buf_b_); buf_b_ = kNullVkHandle; }
-        if (mem_b_ != kNullVkHandle) { ops_->free_memory(device_, mem_b_); mem_b_ = kNullVkHandle; }
-        if (staging_buf_ != kNullVkHandle) { ops_->destroy_buffer(device_, staging_buf_); staging_buf_ = kNullVkHandle; }
-        if (staging_mem_ != kNullVkHandle) { ops_->free_memory(device_, staging_mem_); staging_mem_ = kNullVkHandle; }
-        buffer_capacity_ = 0ULL;
-        compute_device_bytes_ = 0ULL;
-        compute_host_bytes_ = 0ULL;
-    }
-
-    std::optional<VulkanErrorRecord> ensure_buffers(std::uint64_t size) {
-        if (buffer_capacity_ >= size && buf_a_ != kNullVkHandle && buf_b_ != kNullVkHandle &&
-            staging_buf_ != kNullVkHandle) {
-            ops_->update_compute_descriptor_sets(
-                device_, desc_set_ab_, desc_set_ba_, buf_a_, buf_b_, size);
-            return std::nullopt;
-        }
-        release_buffers();
-
-        std::uint64_t alloc_a = 0ULL;
-        std::uint64_t alloc_b = 0ULL;
-        std::uint64_t alloc_stg = 0ULL;
-        std::string failed_op;
-
-        std::int32_t rc = ops_->create_allocated_buffer(
-            device_, phys_device_, size, VulkanBufferKind::DeviceStorage, buf_a_, mem_a_, alloc_a, failed_op);
-        if (rc != kVkSuccess) {
-            release_buffers();
-            return make_err(rc, failed_op.c_str(), "Failed to allocate compute buffer A");
-        }
-        rc = ops_->create_allocated_buffer(
-            device_, phys_device_, size, VulkanBufferKind::DeviceStorage, buf_b_, mem_b_, alloc_b, failed_op);
-        if (rc != kVkSuccess) {
-            release_buffers();
-            return make_err(rc, failed_op.c_str(), "Failed to allocate compute buffer B");
-        }
-        rc = ops_->create_allocated_buffer(
-            device_, phys_device_, size, VulkanBufferKind::ComputeStaging, staging_buf_, staging_mem_, alloc_stg, failed_op);
-        if (rc != kVkSuccess) {
-            release_buffers();
-            return make_err(rc, failed_op.c_str(), "Failed to allocate compute staging buffer");
-        }
-        buffer_capacity_ = size;
-        compute_device_bytes_ = alloc_a + alloc_b;
-        compute_host_bytes_ = alloc_stg;
-        ops_->update_compute_descriptor_sets(
-            device_, desc_set_ab_, desc_set_ba_, buf_a_, buf_b_, size);
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> copy_buffer_sync(VkHandle src, VkHandle dst, std::uint64_t size) {
-        std::int32_t rc = ops_->record_buffer_copy(cmd_buf_, src, dst, size, dst == staging_buf_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "recordBufferCopy", "Buffer copy command recording failed");
-        }
-        rc = ops_->reset_fence(device_, fence_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkResetFences", "Copy fence reset failed");
-        }
-        rc = ops_->queue_submit(queue_, cmd_buf_, fence_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkQueueSubmit", "Copy queue submit failed");
-        }
-        compute_pending_ = true;
-        const std::atomic<bool> no_cancel{false};
-        bool cancelled = false;
-        const std::int32_t wrc =
-            wait_fence_handle(fence_, compute_pending_, 500'000'000ULL, no_cancel, cancelled);
-        if (wrc != kVkSuccess) {
-            return make_err(wrc, "vkWaitForFences", "Copy fence wait failed");
-        }
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> upload_input(const std::vector<std::uint8_t>& input_bytes,
-                                                  std::uint64_t size) {
-        const std::int32_t rc =
-            ops_->write_mapped_memory(device_, staging_mem_, input_bytes.data(), static_cast<std::size_t>(size));
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkMapMemory", "Failed to write compute staging buffer");
-        }
-        return copy_buffer_sync(staging_buf_, buf_a_, size);
-    }
-
-    std::optional<VulkanErrorRecord> download_output(VkHandle src_buf,
-                                                     std::vector<std::uint8_t>& output_bytes,
-                                                     std::uint64_t size) {
-        if (auto err = copy_buffer_sync(src_buf, staging_buf_, size)) {
-            return err;
-        }
-        output_bytes.resize(static_cast<std::size_t>(size));
-        const std::int32_t rc =
-            ops_->read_mapped_memory(device_, staging_mem_, output_bytes.data(), static_cast<std::size_t>(size));
-        if (rc != kVkSuccess) {
-            output_bytes.clear();
-            return make_err(rc, "vkMapMemory", "Failed to read compute staging buffer");
-        }
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> ensure_graphics_initialized() {
-        if (gfx_initialized_) {
-            return std::nullopt;
-        }
-        if (!caps_.selected_graphics_queue_family.has_value()) {
-            return make_err(kVkErrorInitializationFailed, "queueFamily", "No graphics queue family");
-        }
-
-        depth_format_ = ops_->select_depth_format(phys_device_);
-
-        std::int32_t rc =
-            ops_->create_command_pool(device_, *caps_.selected_graphics_queue_family, gfx_cmd_pool_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkCreateCommandPool", "Failed to create graphics command pool");
-        }
-
-        rc = ops_->allocate_command_buffer(device_, gfx_cmd_pool_, gfx_cmd_buf_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkAllocateCommandBuffers", "Failed to allocate graphics command buffer");
-        }
-
-        rc = ops_->create_fence(device_, gfx_fence_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkCreateFence", "Failed to create graphics fence");
-        }
-
-        if (caps_.graphics_timestamps_supported) {
-            rc = ops_->create_timestamp_query_pool(device_, 2U, gfx_query_pool_);
-            if (rc != kVkSuccess) {
-                gfx_query_pool_ = kNullVkHandle;
-                caps_.graphics_timestamps_supported = false;
-                caps_.graphics_recommended_timing_method = "wall_clock_fence";
-            }
-        }
-
-        rc = ops_->create_texture_descriptor_set_layout(device_, gfx_tex_desc_layout_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkCreateDescriptorSetLayout", "Failed to create texture descriptor layout");
-        }
-
-        rc = ops_->create_graphics_pipeline_layout(
-            device_, kNullVkHandle, sizeof(PushConstants), gfx_pipe_layout_plain_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkCreatePipelineLayout", "Failed to create plain graphics pipeline layout");
-        }
-
-        rc = ops_->create_graphics_pipeline_layout(
-            device_, gfx_tex_desc_layout_, sizeof(PushConstants), gfx_pipe_layout_tex_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkCreatePipelineLayout", "Failed to create textured pipeline layout");
-        }
-
-        rc = ops_->create_texture_descriptor_pool_and_set(
-            device_, gfx_tex_desc_layout_, gfx_tex_desc_pool_, gfx_tex_desc_set_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkAllocateDescriptorSets", "Failed to allocate texture descriptor set");
-        }
-
-        rc = ops_->create_render_pass(device_, depth_format_, gfx_render_pass_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkCreateRenderPass", "Failed to create offscreen render pass");
-        }
-
-        gfx_initialized_ = true;
-        return std::nullopt;
-    }
-
-    void release_render_targets() {
-        if (gfx_pending_) {
-            release_gfx_targets_when_idle_ = true;
-            return;
-        }
-        release_gfx_targets_when_idle_ = false;
-        if (device_ == kNullVkHandle) {
-            return;
-        }
-        if (!device_lost_.load(std::memory_order_acquire) && gfx_queue_ != kNullVkHandle) {
-            const std::int32_t idle_rc = ops_->queue_wait_idle(gfx_queue_);
-            if (idle_rc == kVkErrorDeviceLost) {
-                device_lost_.store(true, std::memory_order_release);
-            }
-        }
-        if (gfx_fb_ != kNullVkHandle) { ops_->destroy_framebuffer(device_, gfx_fb_); gfx_fb_ = kNullVkHandle; }
-        if (color_view_ != kNullVkHandle) { ops_->destroy_image_view(device_, color_view_); color_view_ = kNullVkHandle; }
-        if (color_image_ != kNullVkHandle) { ops_->destroy_image(device_, color_image_); color_image_ = kNullVkHandle; }
-        if (color_mem_ != kNullVkHandle) { ops_->free_memory(device_, color_mem_); color_mem_ = kNullVkHandle; }
-        if (depth_view_ != kNullVkHandle) { ops_->destroy_image_view(device_, depth_view_); depth_view_ = kNullVkHandle; }
-        if (depth_image_ != kNullVkHandle) { ops_->destroy_image(device_, depth_image_); depth_image_ = kNullVkHandle; }
-        if (depth_mem_ != kNullVkHandle) { ops_->free_memory(device_, depth_mem_); depth_mem_ = kNullVkHandle; }
-        if (gfx_staging_buf_ != kNullVkHandle) { ops_->destroy_buffer(device_, gfx_staging_buf_); gfx_staging_buf_ = kNullVkHandle; }
-        if (gfx_staging_mem_ != kNullVkHandle) { ops_->free_memory(device_, gfx_staging_mem_); gfx_staging_mem_ = kNullVkHandle; }
-        rt_width_ = 0U;
-        rt_height_ = 0U;
-        gfx_rt_device_bytes_ = 0ULL;
-        gfx_rt_host_bytes_ = 0ULL;
-    }
-
-    std::optional<VulkanErrorRecord> ensure_render_targets(std::uint32_t width, std::uint32_t height) {
-        if (rt_width_ == width && rt_height_ == height && gfx_fb_ != kNullVkHandle) {
-            return std::nullopt;
-        }
-        release_render_targets();
-
-        std::uint64_t color_alloc = 0ULL;
-        std::uint64_t depth_alloc = 0ULL;
-        std::uint64_t stg_alloc = 0ULL;
-        std::string failed_op;
-
-        std::int32_t rc = ops_->create_allocated_image_2d(
-            device_,
-            phys_device_,
-            width,
-            height,
-            VulkanImageKind::ColorTarget,
-            depth_format_,
-            color_image_,
-            color_mem_,
-            color_view_,
-            color_alloc,
-            failed_op);
-        if (rc != kVkSuccess) {
-            release_render_targets();
-            return make_err(rc, failed_op.c_str(), "Failed to create offscreen color target");
-        }
-
-        rc = ops_->create_allocated_image_2d(
-            device_,
-            phys_device_,
-            width,
-            height,
-            VulkanImageKind::DepthTarget,
-            depth_format_,
-            depth_image_,
-            depth_mem_,
-            depth_view_,
-            depth_alloc,
-            failed_op);
-        if (rc != kVkSuccess) {
-            release_render_targets();
-            return make_err(rc, failed_op.c_str(), "Failed to create offscreen depth target");
-        }
-
-        const std::uint64_t readback_bytes =
-            static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
-        rc = ops_->create_allocated_buffer(
-            device_,
-            phys_device_,
-            readback_bytes,
-            VulkanBufferKind::ReadbackStaging,
-            gfx_staging_buf_,
-            gfx_staging_mem_,
-            stg_alloc,
-            failed_op);
-        if (rc != kVkSuccess) {
-            release_render_targets();
-            return make_err(rc, failed_op.c_str(), "Failed to allocate readback staging buffer");
-        }
-
-        rc = ops_->create_framebuffer(
-            device_, gfx_render_pass_, color_view_, depth_view_, width, height, gfx_fb_);
-        if (rc != kVkSuccess) {
-            release_render_targets();
-            return make_err(rc, "vkCreateFramebuffer", "Failed to create offscreen framebuffer");
-        }
-
-        rt_width_ = width;
-        rt_height_ = height;
-        gfx_rt_device_bytes_ = color_alloc + depth_alloc;
-        gfx_rt_host_bytes_ = stg_alloc;
-        return std::nullopt;
-    }
-
-    template <typename RecordFn>
-    std::optional<VulkanErrorRecord> submit_gfx_oneshot_copy(RecordFn&& recorder) {
-        std::int32_t rc = recorder(gfx_cmd_buf_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "recordGraphicsCopy", "Graphics oneshot copy recording failed");
-        }
-        rc = ops_->reset_fence(device_, gfx_fence_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkResetFences", "Graphics oneshot fence reset failed");
-        }
-        rc = ops_->queue_submit(gfx_queue_, gfx_cmd_buf_, gfx_fence_);
-        if (rc != kVkSuccess) {
-            return make_err(rc, "vkQueueSubmit", "Graphics oneshot submit failed");
-        }
-        gfx_pending_ = true;
-        const std::atomic<bool> no_cancel{false};
-        bool cancelled = false;
-        const std::int32_t wrc =
-            wait_fence_handle(gfx_fence_, gfx_pending_, 500'000'000ULL, no_cancel, cancelled);
-        if (wrc != kVkSuccess) {
-            return make_err(wrc, "vkWaitForFences", "Graphics oneshot fence wait failed");
-        }
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> upload_device_buffer(const void* data,
-                                                          std::uint64_t size,
-                                                          VulkanBufferKind usage_kind,
-                                                          VkHandle& out_buf,
-                                                          VkHandle& out_mem,
-                                                          std::uint64_t& out_alloc_bytes) {
-        VkHandle stg = kNullVkHandle;
-        VkHandle stg_mem = kNullVkHandle;
-        std::uint64_t stg_alloc = 0ULL;
-        std::string failed_op;
-
-        std::int32_t rc = ops_->create_allocated_buffer(
-            device_, phys_device_, size, VulkanBufferKind::UploadStaging, stg, stg_mem, stg_alloc, failed_op);
-        if (rc != kVkSuccess) {
-            return make_err(rc, failed_op.c_str(), "Failed to allocate geometry upload staging buffer");
-        }
-
-        rc = ops_->write_mapped_memory(device_, stg_mem, data, static_cast<std::size_t>(size));
-        if (rc != kVkSuccess) {
-            ops_->destroy_buffer(device_, stg);
-            ops_->free_memory(device_, stg_mem);
-            return make_err(rc, "vkMapMemory", "Failed to write geometry staging buffer");
-        }
-
-        rc = ops_->create_allocated_buffer(
-            device_, phys_device_, size, usage_kind, out_buf, out_mem, out_alloc_bytes, failed_op);
-        if (rc != kVkSuccess) {
-            ops_->destroy_buffer(device_, stg);
-            ops_->free_memory(device_, stg_mem);
-            return make_err(rc, failed_op.c_str(), "Failed to allocate device geometry buffer");
-        }
-
-        const auto copy_err = submit_gfx_oneshot_copy([&](VkHandle cb) {
-            return ops_->record_buffer_copy(cb, stg, out_buf, size, false);
-        });
-        release_upload_staging(stg, stg_mem, stg_alloc, /*is_gfx=*/true);
-        return copy_err;
-    }
-
-    void release_graphics_assets() {
-        if (gfx_pending_) {
-            release_gfx_assets_when_idle_ = true;
-            return;
-        }
-        release_gfx_assets_when_idle_ = false;
-        if (device_ == kNullVkHandle) {
-            return;
-        }
-        auto destroy_bm = [&](VkHandle& b, VkHandle& m) {
-            if (b != kNullVkHandle) { ops_->destroy_buffer(device_, b); b = kNullVkHandle; }
-            if (m != kNullVkHandle) { ops_->free_memory(device_, m); m = kNullVkHandle; }
-        };
-        destroy_bm(grid_vbo_, grid_vbo_mem_);
-        destroy_bm(grid_ibo_, grid_ibo_mem_);
-        destroy_bm(quad_vbo_, quad_vbo_mem_);
-        destroy_bm(quad_ibo_, quad_ibo_mem_);
-        destroy_bm(sphere_vbo_, sphere_vbo_mem_);
-        destroy_bm(sphere_ibo_, sphere_ibo_mem_);
-        grid_index_count_ = 0U;
-        quad_index_count_ = 0U;
-        sphere_index_count_ = 0U;
-        if (tex_sampler_ != kNullVkHandle) { ops_->destroy_sampler(device_, tex_sampler_); tex_sampler_ = kNullVkHandle; }
-        if (tex_view_ != kNullVkHandle) { ops_->destroy_image_view(device_, tex_view_); tex_view_ = kNullVkHandle; }
-        if (tex_image_ != kNullVkHandle) { ops_->destroy_image(device_, tex_image_); tex_image_ = kNullVkHandle; }
-        if (tex_mem_ != kNullVkHandle) { ops_->free_memory(device_, tex_mem_); tex_mem_ = kNullVkHandle; }
-        gfx_assets_ready_ = false;
-        gfx_assets_device_bytes_ = 0ULL;
-    }
-
-    std::optional<VulkanErrorRecord> ensure_graphics_assets() {
-        if (gfx_assets_ready_) {
-            return std::nullopt;
-        }
-
-        std::uint64_t total_asset_bytes = 0ULL;
-
-        // 1. 32x32 triangle grid mesh (2048 triangles)
-        {
-            constexpr std::uint32_t kN = 32U;
-            std::vector<GfxVertex> verts;
-            std::vector<std::uint32_t> idxs;
-            verts.reserve((kN + 1U) * (kN + 1U));
-            idxs.reserve(kN * kN * 6U);
-            for (std::uint32_t y = 0U; y <= kN; ++y) {
-                const float v = static_cast<float>(y) / static_cast<float>(kN);
-                const float ny = v * 2.0f - 1.0f;
-                for (std::uint32_t x = 0U; x <= kN; ++x) {
-                    const float u = static_cast<float>(x) / static_cast<float>(kN);
-                    const float nx = u * 2.0f - 1.0f;
-                    verts.push_back(GfxVertex{nx, ny, 0.0f, 0.0f, 0.0f, 1.0f, u, v});
-                }
-            }
-            for (std::uint32_t y = 0U; y < kN; ++y) {
-                for (std::uint32_t x = 0U; x < kN; ++x) {
-                    const std::uint32_t i0 = y * (kN + 1U) + x;
-                    const std::uint32_t i1 = i0 + 1U;
-                    const std::uint32_t i2 = i0 + (kN + 1U);
-                    const std::uint32_t i3 = i2 + 1U;
-                    idxs.push_back(i0);
-                    idxs.push_back(i1);
-                    idxs.push_back(i3);
-                    idxs.push_back(i0);
-                    idxs.push_back(i3);
-                    idxs.push_back(i2);
-                }
-            }
-            grid_index_count_ = static_cast<std::uint32_t>(idxs.size());
-            std::uint64_t alloc_v = 0ULL;
-            std::uint64_t alloc_i = 0ULL;
-            if (auto err = upload_device_buffer(verts.data(),
-                                                verts.size() * sizeof(GfxVertex),
-                                                VulkanBufferKind::VertexBuffer,
-                                                grid_vbo_,
-                                                grid_vbo_mem_,
-                                                alloc_v)) {
-                release_graphics_assets();
-                return err;
-            }
-            total_asset_bytes += alloc_v;
-            if (auto err = upload_device_buffer(idxs.data(),
-                                                idxs.size() * sizeof(std::uint32_t),
-                                                VulkanBufferKind::IndexBuffer,
-                                                grid_ibo_,
-                                                grid_ibo_mem_,
-                                                alloc_i)) {
-                release_graphics_assets();
-                return err;
-            }
-            total_asset_bytes += alloc_i;
-        }
-
-        // 2. Fullscreen quad
-        {
-            const GfxVertex verts[4] = {
-                {-1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
-                { 1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
-                { 1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
-                {-1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
-            };
-            const std::uint32_t idxs[6] = {0U, 1U, 2U, 0U, 2U, 3U};
-            quad_index_count_ = 6U;
-            std::uint64_t alloc_v = 0ULL;
-            std::uint64_t alloc_i = 0ULL;
-            if (auto err = upload_device_buffer(verts, sizeof(verts), VulkanBufferKind::VertexBuffer,
-                                                quad_vbo_, quad_vbo_mem_, alloc_v)) {
-                release_graphics_assets();
-                return err;
-            }
-            total_asset_bytes += alloc_v;
-            if (auto err = upload_device_buffer(idxs, sizeof(idxs), VulkanBufferKind::IndexBuffer,
-                                                quad_ibo_, quad_ibo_mem_, alloc_i)) {
-                release_graphics_assets();
-                return err;
-            }
-            total_asset_bytes += alloc_i;
-        }
-
-        // 3. Technical UV-sphere mesh (64x32 = 4096 triangles)
-        {
-            constexpr std::uint32_t kLon = 64U;
-            constexpr std::uint32_t kLat = 32U;
-            constexpr float kPi = 3.14159265358979f;
-            std::vector<GfxVertex> verts;
-            std::vector<std::uint32_t> idxs;
-            verts.reserve((kLon + 1U) * (kLat + 1U));
-            idxs.reserve(kLon * kLat * 6U);
-            for (std::uint32_t la = 0U; la <= kLat; ++la) {
-                const float v = static_cast<float>(la) / static_cast<float>(kLat);
-                const float theta = v * kPi;
-                const float st = std::sin(theta);
-                const float ct = std::cos(theta);
-                for (std::uint32_t lo = 0U; lo <= kLon; ++lo) {
-                    const float u = static_cast<float>(lo) / static_cast<float>(kLon);
-                    const float phi = u * 2.0f * kPi;
-                    const float x = st * std::cos(phi);
-                    const float y = st * std::sin(phi);
-                    const float z = ct;
-                    verts.push_back(GfxVertex{x, y, z, x, y, z, u, v});
-                }
-            }
-            for (std::uint32_t la = 0U; la < kLat; ++la) {
-                for (std::uint32_t lo = 0U; lo < kLon; ++lo) {
-                    const std::uint32_t i0 = la * (kLon + 1U) + lo;
-                    const std::uint32_t i1 = i0 + 1U;
-                    const std::uint32_t i2 = i0 + (kLon + 1U);
-                    const std::uint32_t i3 = i2 + 1U;
-                    idxs.push_back(i0);
-                    idxs.push_back(i1);
-                    idxs.push_back(i3);
-                    idxs.push_back(i0);
-                    idxs.push_back(i3);
-                    idxs.push_back(i2);
-                }
-            }
-            sphere_index_count_ = static_cast<std::uint32_t>(idxs.size());
-            std::uint64_t alloc_v = 0ULL;
-            std::uint64_t alloc_i = 0ULL;
-            if (auto err = upload_device_buffer(verts.data(),
-                                                verts.size() * sizeof(GfxVertex),
-                                                VulkanBufferKind::VertexBuffer,
-                                                sphere_vbo_,
-                                                sphere_vbo_mem_,
-                                                alloc_v)) {
-                release_graphics_assets();
-                return err;
-            }
-            total_asset_bytes += alloc_v;
-            if (auto err = upload_device_buffer(idxs.data(),
-                                                idxs.size() * sizeof(std::uint32_t),
-                                                VulkanBufferKind::IndexBuffer,
-                                                sphere_ibo_,
-                                                sphere_ibo_mem_,
-                                                alloc_i)) {
-                release_graphics_assets();
-                return err;
-            }
-            total_asset_bytes += alloc_i;
-        }
-
-        // 4. Deterministic 256x256 RGBA8 calibration texture + linear sampler
-        {
-            const std::vector<std::uint8_t> tex_bytes =
-                kaibench::bench::build_reference_calibration_texture_256();
-            std::uint64_t tex_alloc = 0ULL;
-            std::string failed_op;
-            std::int32_t rc = ops_->create_allocated_image_2d(
-                device_,
-                phys_device_,
-                256U,
-                256U,
-                VulkanImageKind::SampledTexture,
-                depth_format_,
-                tex_image_,
-                tex_mem_,
-                tex_view_,
-                tex_alloc,
-                failed_op);
-            if (rc != kVkSuccess) {
-                release_graphics_assets();
-                return make_err(rc, failed_op.c_str(), "Failed to create calibration texture image");
-            }
-            total_asset_bytes += tex_alloc;
-
-            VkHandle stg = kNullVkHandle;
-            VkHandle stg_mem = kNullVkHandle;
-            std::uint64_t stg_alloc = 0ULL;
-            rc = ops_->create_allocated_buffer(
-                device_,
-                phys_device_,
-                tex_bytes.size(),
-                VulkanBufferKind::UploadStaging,
-                stg,
-                stg_mem,
-                stg_alloc,
-                failed_op);
-            if (rc != kVkSuccess) {
-                release_graphics_assets();
-                return make_err(rc, failed_op.c_str(), "Failed to allocate texture staging buffer");
-            }
-            rc = ops_->write_mapped_memory(device_, stg_mem, tex_bytes.data(), tex_bytes.size());
-            if (rc != kVkSuccess) {
-                ops_->destroy_buffer(device_, stg);
-                ops_->free_memory(device_, stg_mem);
-                release_graphics_assets();
-                return make_err(rc, "vkMapMemory", "Failed to write texture staging buffer");
-            }
-
-            const auto up_err = submit_gfx_oneshot_copy([&](VkHandle cb) {
-                return ops_->record_texture_upload(cb, stg, tex_image_, 256U, 256U);
-            });
-            release_upload_staging(stg, stg_mem, stg_alloc, /*is_gfx=*/true);
-            if (up_err) {
-                release_graphics_assets();
-                return up_err;
-            }
-
-            rc = ops_->create_sampler(device_, tex_sampler_);
-            if (rc != kVkSuccess) {
-                release_graphics_assets();
-                return make_err(rc, "vkCreateSampler", "Failed to create calibration texture sampler");
-            }
-
-            ops_->update_texture_descriptor_set(device_, gfx_tex_desc_set_, tex_sampler_, tex_view_);
-        }
-
-        gfx_assets_device_bytes_ = total_asset_bytes;
-        gfx_assets_ready_ = true;
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> create_shader_mod(const std::uint32_t* words,
-                                                       std::size_t word_count,
-                                                       VkHandle& out_mod) {
-        if (out_mod != kNullVkHandle) {
-            return std::nullopt;
-        }
-        if (words == nullptr || word_count == 0U) {
-            return make_err(kVkErrorInitializationFailed, "shaderModule", "Missing graphics SPIR-V binary");
-        }
-        const std::int32_t rc = ops_->create_shader_module(device_, words, word_count, out_mod);
-        if (rc != kVkSuccess) {
-            out_mod = kNullVkHandle;
-            return make_err(rc, "vkCreateShaderModule", "Failed to create graphics shader module");
-        }
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> build_graphics_pipeline(VkHandle vert_mod,
-                                                             VkHandle frag_mod,
-                                                             VkHandle layout,
-                                                             GpuGraphicsWorkloadKind kind,
-                                                             VkHandle& out_pipe) {
-        const std::int32_t rc = ops_->create_graphics_pipeline(
-            device_, vert_mod, frag_mod, layout, gfx_render_pass_, kind, out_pipe);
-        if (rc != kVkSuccess) {
-            out_pipe = kNullVkHandle;
-            return make_err(rc, "vkCreateGraphicsPipelines", "Failed to create graphics pipeline");
-        }
-        return std::nullopt;
-    }
-
-    std::optional<VulkanErrorRecord> ensure_graphics_pipeline(const GpuGraphicsParams& params,
-                                                              VkHandle& out_pipe) {
-        switch (params.kind) {
-            case GpuGraphicsWorkloadKind::GeometryThroughput:
-                if (pipe_geom_ != kNullVkHandle) { out_pipe = pipe_geom_; return std::nullopt; }
-                if (auto e = create_shader_mod(params.vert_spirv_words, params.vert_spirv_word_count, mod_geom_v_)) return e;
-                if (auto e = create_shader_mod(params.frag_spirv_words, params.frag_spirv_word_count, mod_geom_f_)) return e;
-                if (auto e = build_graphics_pipeline(mod_geom_v_, mod_geom_f_, gfx_pipe_layout_plain_, params.kind, pipe_geom_)) return e;
-                out_pipe = pipe_geom_;
-                return std::nullopt;
-            case GpuGraphicsWorkloadKind::FillRate:
-                if (pipe_fill_ != kNullVkHandle) { out_pipe = pipe_fill_; return std::nullopt; }
-                if (auto e = create_shader_mod(params.vert_spirv_words, params.vert_spirv_word_count, mod_quad_v_)) return e;
-                if (auto e = create_shader_mod(params.frag_spirv_words, params.frag_spirv_word_count, mod_fill_f_)) return e;
-                if (auto e = build_graphics_pipeline(mod_quad_v_, mod_fill_f_, gfx_pipe_layout_plain_, params.kind, pipe_fill_)) return e;
-                out_pipe = pipe_fill_;
-                return std::nullopt;
-            case GpuGraphicsWorkloadKind::TextureSampling:
-                if (pipe_tex_ != kNullVkHandle) { out_pipe = pipe_tex_; return std::nullopt; }
-                if (auto e = create_shader_mod(params.vert_spirv_words, params.vert_spirv_word_count, mod_quad_v_)) return e;
-                if (auto e = create_shader_mod(params.frag_spirv_words, params.frag_spirv_word_count, mod_tex_f_)) return e;
-                if (auto e = build_graphics_pipeline(mod_quad_v_, mod_tex_f_, gfx_pipe_layout_tex_, params.kind, pipe_tex_)) return e;
-                out_pipe = pipe_tex_;
-                return std::nullopt;
-            case GpuGraphicsWorkloadKind::TechnicalPbr:
-                if (pipe_pbr_ != kNullVkHandle) { out_pipe = pipe_pbr_; return std::nullopt; }
-                if (auto e = create_shader_mod(params.vert_spirv_words, params.vert_spirv_word_count, mod_pbr_v_)) return e;
-                if (auto e = create_shader_mod(params.frag_spirv_words, params.frag_spirv_word_count, mod_pbr_f_)) return e;
-                if (auto e = build_graphics_pipeline(mod_pbr_v_, mod_pbr_f_, gfx_pipe_layout_plain_, params.kind, pipe_pbr_)) return e;
-                out_pipe = pipe_pbr_;
-                return std::nullopt;
-            case GpuGraphicsWorkloadKind::DrawSubmission:
-                if (pipe_draw_ != kNullVkHandle) { out_pipe = pipe_draw_; return std::nullopt; }
-                if (auto e = create_shader_mod(params.vert_spirv_words, params.vert_spirv_word_count, mod_draw_v_)) return e;
-                if (auto e = create_shader_mod(params.frag_spirv_words, params.frag_spirv_word_count, mod_draw_f_)) return e;
-                if (auto e = build_graphics_pipeline(mod_draw_v_, mod_draw_f_, gfx_pipe_layout_plain_, params.kind, pipe_draw_)) return e;
-                out_pipe = pipe_draw_;
-                return std::nullopt;
-        }
-        return make_err(kVkErrorInitializationFailed, "pipeline", "Unknown graphics workload kind");
-    }
-
-    std::optional<VulkanErrorRecord> download_color_image(std::uint32_t width,
-                                                          std::uint32_t height,
-                                                          std::vector<std::uint8_t>& out_rgba) {
-        if (auto err = submit_gfx_oneshot_copy([&](VkHandle cb) {
-                return ops_->record_color_readback(cb, color_image_, gfx_staging_buf_, width, height);
-            })) {
-            return err;
-        }
-
-        const std::size_t bytes =
-            static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
-        out_rgba.resize(bytes);
-        const std::int32_t rc =
-            ops_->read_mapped_memory(device_, gfx_staging_mem_, out_rgba.data(), bytes);
-        if (rc != kVkSuccess) {
-            out_rgba.clear();
-            return make_err(rc, "vkMapMemory", "Failed to read offscreen color readback buffer");
-        }
-        return std::nullopt;
-    }
-
-    void release_graphics_init() {
-        if (device_ == kNullVkHandle || !ops_) {
-            return;
-        }
-        if (gfx_render_pass_ != kNullVkHandle) { ops_->destroy_render_pass(device_, gfx_render_pass_); gfx_render_pass_ = kNullVkHandle; }
-        if (gfx_tex_desc_pool_ != kNullVkHandle) { ops_->destroy_descriptor_pool(device_, gfx_tex_desc_pool_); gfx_tex_desc_pool_ = kNullVkHandle; }
-        if (gfx_pipe_layout_tex_ != kNullVkHandle) { ops_->destroy_pipeline_layout(device_, gfx_pipe_layout_tex_); gfx_pipe_layout_tex_ = kNullVkHandle; }
-        if (gfx_pipe_layout_plain_ != kNullVkHandle) { ops_->destroy_pipeline_layout(device_, gfx_pipe_layout_plain_); gfx_pipe_layout_plain_ = kNullVkHandle; }
-        if (gfx_tex_desc_layout_ != kNullVkHandle) { ops_->destroy_descriptor_set_layout(device_, gfx_tex_desc_layout_); gfx_tex_desc_layout_ = kNullVkHandle; }
-        if (gfx_query_pool_ != kNullVkHandle) { ops_->destroy_query_pool(device_, gfx_query_pool_); gfx_query_pool_ = kNullVkHandle; }
-        if (gfx_fence_ != kNullVkHandle) { ops_->destroy_fence(device_, gfx_fence_); gfx_fence_ = kNullVkHandle; }
-        if (gfx_cmd_pool_ != kNullVkHandle) { ops_->destroy_command_pool(device_, gfx_cmd_pool_); gfx_cmd_pool_ = kNullVkHandle; }
-        gfx_tex_desc_set_ = kNullVkHandle;
-        gfx_cmd_buf_ = kNullVkHandle;
-        gfx_initialized_ = false;
-    }
-
-    void cleanup() {
-        if (!ops_) {
-            return;
-        }
-        if (device_ != kNullVkHandle) {
-            if (!device_lost_.load(std::memory_order_acquire)) {
-                const std::int32_t idle_rc = ops_->device_wait_idle(device_);
-                if (idle_rc == kVkErrorDeviceLost) {
-                    device_lost_.store(true, std::memory_order_release);
-                }
-            }
-            compute_pending_ = false;
-            gfx_pending_ = false;
-            release_compute_buffers_when_idle_ = false;
-            release_gfx_assets_when_idle_ = false;
-            release_gfx_targets_when_idle_ = false;
-            drain_deferred_staging(deferred_compute_staging_);
-            drain_deferred_staging(deferred_gfx_staging_);
-
-            release_render_targets();
-            release_graphics_assets();
-
-            auto destroy_pipe = [&](VkHandle& p) {
-                if (p != kNullVkHandle) { ops_->destroy_pipeline(device_, p); p = kNullVkHandle; }
-            };
-            auto destroy_mod = [&](VkHandle& m) {
-                if (m != kNullVkHandle) { ops_->destroy_shader_module(device_, m); m = kNullVkHandle; }
-            };
-            destroy_pipe(pipe_geom_);
-            destroy_pipe(pipe_fill_);
-            destroy_pipe(pipe_tex_);
-            destroy_pipe(pipe_pbr_);
-            destroy_pipe(pipe_draw_);
-            destroy_mod(mod_geom_v_);
-            destroy_mod(mod_geom_f_);
-            destroy_mod(mod_quad_v_);
-            destroy_mod(mod_fill_f_);
-            destroy_mod(mod_tex_f_);
-            destroy_mod(mod_pbr_v_);
-            destroy_mod(mod_pbr_f_);
-            destroy_mod(mod_draw_v_);
-            destroy_mod(mod_draw_f_);
-            release_graphics_init();
-            gfx_queue_ = kNullVkHandle;
-
-            release_buffers();
-            destroy_pipe(pipe_fp32_);
-            destroy_mod(mod_fp32_);
-            destroy_pipe(pipe_fp16_);
-            destroy_mod(mod_fp16_);
-            destroy_pipe(pipe_bw_);
-            destroy_mod(mod_bw_);
-            if (desc_pool_ != kNullVkHandle) { ops_->destroy_descriptor_pool(device_, desc_pool_); desc_pool_ = kNullVkHandle; }
-            if (pipeline_layout_ != kNullVkHandle) { ops_->destroy_pipeline_layout(device_, pipeline_layout_); pipeline_layout_ = kNullVkHandle; }
-            if (desc_layout_ != kNullVkHandle) { ops_->destroy_descriptor_set_layout(device_, desc_layout_); desc_layout_ = kNullVkHandle; }
-            if (query_pool_ != kNullVkHandle) { ops_->destroy_query_pool(device_, query_pool_); query_pool_ = kNullVkHandle; }
-            if (fence_ != kNullVkHandle) { ops_->destroy_fence(device_, fence_); fence_ = kNullVkHandle; }
-            if (cmd_pool_ != kNullVkHandle) { ops_->destroy_command_pool(device_, cmd_pool_); cmd_pool_ = kNullVkHandle; }
-            ops_->destroy_device(device_);
-            device_ = kNullVkHandle;
-            queue_ = kNullVkHandle;
-            cmd_buf_ = kNullVkHandle;
-            desc_set_ab_ = kNullVkHandle;
-            desc_set_ba_ = kNullVkHandle;
-        }
-        if (instance_ != kNullVkHandle) {
-            ops_->destroy_instance(instance_);
-            instance_ = kNullVkHandle;
-        }
-        phys_device_ = kNullVkHandle;
-        initialized_ = false;
-    }
 };
 
 #if defined(KAIBENCH_TARGET_NS2)
@@ -2795,6 +924,219 @@ public:
         }
     }
 
+    bool supports_batched_compute_recording() const noexcept override { return true; }
+    bool supports_batched_transfer_recording() const noexcept override { return true; }
+
+    std::int32_t record_compute_transfer_pipeline(VkHandle cmd_buf,
+                                                  VkHandle query_pool,
+                                                  bool use_ts,
+                                                  VkHandle pipeline,
+                                                  VkHandle pipeline_layout,
+                                                  VkHandle desc_set_ab,
+                                                  VkHandle desc_set_ba,
+                                                  VkHandle staging_buf,
+                                                  VkHandle buf_a,
+                                                  VkHandle final_buf,
+                                                  std::uint64_t size,
+                                                  const GpuDispatchParams& params) override {
+        VkCommandBuffer cb = from_handle<VkCommandBuffer>(cmd_buf);
+        VkResult rc = vkResetCommandBuffer(cb, 0U);
+        if (rc != VK_SUCCESS) return static_cast<std::int32_t>(rc);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        rc = vkBeginCommandBuffer(cb, &bi);
+        if (rc != VK_SUCCESS) return static_cast<std::int32_t>(rc);
+
+        VkBufferCopy in_region{0ULL, 0ULL, static_cast<VkDeviceSize>(size)};
+        vkCmdCopyBuffer(cb, from_handle<VkBuffer>(staging_buf), from_handle<VkBuffer>(buf_a), 1U, &in_region);
+
+        VkMemoryBarrier in_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   nullptr,
+                                   VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0U,
+                             1U,
+                             &in_barrier,
+                             0U,
+                             nullptr,
+                             0U,
+                             nullptr);
+
+        VkQueryPool qp = from_handle<VkQueryPool>(query_pool);
+        if (use_ts) {
+            vkCmdResetQueryPool(cb, qp, 0U, 2U);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0U);
+        }
+
+        const std::uint32_t passes = (params.passes == 0U) ? 1U : params.passes;
+        const std::uint32_t wg = params.workgroup_size_x;
+        const std::uint32_t groups_x = (params.element_count + wg - 1U) / wg;
+        VkPipelineLayout pl = from_handle<VkPipelineLayout>(pipeline_layout);
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, from_handle<VkPipeline>(pipeline));
+        for (std::uint32_t p = 0U; p < passes; ++p) {
+            VkDescriptorSet dset = ((p % 2U) == 0U)
+                                       ? from_handle<VkDescriptorSet>(desc_set_ab)
+                                       : from_handle<VkDescriptorSet>(desc_set_ba);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0U, 1U, &dset, 0U, nullptr);
+
+            PushConstants pc{};
+            pc.u0 = params.element_count;
+            if (params.kernel == GpuKernelKind::BufferBandwidth) {
+                pc.u1 = p;
+                pc.f0 = params.bias;
+                pc.f1 = 0.0f;
+            } else {
+                pc.u1 = params.iterations;
+                pc.f0 = params.scale;
+                pc.f1 = params.bias;
+            }
+            vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(PushConstants), &pc);
+            vkCmdDispatch(cb, groups_x, 1U, 1U);
+
+            if (p + 1U < passes) {
+                VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                        nullptr,
+                                        VK_ACCESS_SHADER_WRITE_BIT,
+                                        VK_ACCESS_SHADER_READ_BIT};
+                vkCmdPipelineBarrier(cb,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     0U,
+                                     1U,
+                                     &barrier,
+                                     0U,
+                                     nullptr,
+                                     0U,
+                                     nullptr);
+            }
+        }
+
+        VkMemoryBarrier end_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                    nullptr,
+                                    VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0U,
+                             1U,
+                             &end_barrier,
+                             0U,
+                             nullptr,
+                             0U,
+                             nullptr);
+
+        if (use_ts) {
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1U);
+        }
+
+        VkBufferCopy out_region{0ULL, 0ULL, static_cast<VkDeviceSize>(size)};
+        vkCmdCopyBuffer(cb, from_handle<VkBuffer>(final_buf), from_handle<VkBuffer>(staging_buf), 1U, &out_region);
+        make_copy_visible_to_host(cb);
+        return static_cast<std::int32_t>(vkEndCommandBuffer(cb));
+    }
+
+    std::int32_t record_transfer_batch(VkHandle cmd_buf,
+                                       const VulkanTransferCopy* copies,
+                                       std::size_t copy_count) override {
+        VkCommandBuffer cb = from_handle<VkCommandBuffer>(cmd_buf);
+        VkResult rc = vkResetCommandBuffer(cb, 0U);
+        if (rc != VK_SUCCESS) return static_cast<std::int32_t>(rc);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        rc = vkBeginCommandBuffer(cb, &bi);
+        if (rc != VK_SUCCESS) return static_cast<std::int32_t>(rc);
+
+        for (std::size_t i = 0U; i < copy_count; ++i) {
+            const VulkanTransferCopy& copy = copies[i];
+            if (copy.is_image) {
+                VkImageMemoryBarrier to_transfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                                 nullptr,
+                                                 0U,
+                                                 VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                 VK_IMAGE_LAYOUT_UNDEFINED,
+                                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                 VK_QUEUE_FAMILY_IGNORED,
+                                                 VK_QUEUE_FAMILY_IGNORED,
+                                                 from_handle<VkImage>(copy.dst_image),
+                                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U}};
+                vkCmdPipelineBarrier(cb,
+                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0U,
+                                     0U,
+                                     nullptr,
+                                     0U,
+                                     nullptr,
+                                     1U,
+                                     &to_transfer);
+
+                VkBufferImageCopy region{};
+                region.bufferOffset = 0ULL;
+                region.bufferRowLength = 0U;
+                region.bufferImageHeight = 0U;
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U};
+                region.imageOffset = {0, 0, 0};
+                region.imageExtent = {copy.width, copy.height, 1U};
+                vkCmdCopyBufferToImage(cb,
+                                       from_handle<VkBuffer>(copy.staging_buf),
+                                       from_handle<VkImage>(copy.dst_image),
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1U,
+                                       &region);
+
+                VkImageMemoryBarrier to_shader{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                               nullptr,
+                                               VK_ACCESS_TRANSFER_WRITE_BIT,
+                                               VK_ACCESS_SHADER_READ_BIT,
+                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                               VK_QUEUE_FAMILY_IGNORED,
+                                               VK_QUEUE_FAMILY_IGNORED,
+                                               from_handle<VkImage>(copy.dst_image),
+                                               {VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U}};
+                vkCmdPipelineBarrier(cb,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     0U,
+                                     0U,
+                                     nullptr,
+                                     0U,
+                                     nullptr,
+                                     1U,
+                                     &to_shader);
+            } else {
+                VkBufferCopy region{0ULL, 0ULL, static_cast<VkDeviceSize>(copy.size)};
+                vkCmdCopyBuffer(
+                    cb, from_handle<VkBuffer>(copy.staging_buf), from_handle<VkBuffer>(copy.dst_buffer), 1U, &region);
+            }
+        }
+
+        VkMemoryBarrier end_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                    nullptr,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                             0U,
+                             1U,
+                             &end_barrier,
+                             0U,
+                             nullptr,
+                             0U,
+                             nullptr);
+        return static_cast<std::int32_t>(vkEndCommandBuffer(cb));
+    }
+
     std::int32_t record_buffer_copy(VkHandle cmd_buf,
                                     VkHandle src,
                                     VkHandle dst,
@@ -3456,6 +1798,24 @@ public:
         rc = vkBeginCommandBuffer(cb, &bi);
         if (rc != VK_SUCCESS) return static_cast<std::int32_t>(rc);
 
+        if (frame_idx > 0U) {
+            VkMemoryBarrier frame_order{VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                        nullptr,
+                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                            VK_ACCESS_SHADER_READ_BIT};
+            vkCmdPipelineBarrier(cb,
+                                 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                                 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                                 0U,
+                                 1U,
+                                 &frame_order,
+                                 0U,
+                                 nullptr,
+                                 0U,
+                                 nullptr);
+        }
+
         VkQueryPool qp = from_handle<VkQueryPool>(query_pool);
         if (use_ts) {
             vkCmdResetQueryPool(cb, qp, 0U, 2U);
@@ -3622,3 +1982,4 @@ std::shared_ptr<IGpuBackend> probe_and_create_default_gpu_backend(
 }
 
 }  // namespace kaibench::gpu
+
