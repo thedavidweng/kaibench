@@ -424,7 +424,7 @@ KB_TEST(runner_subtracts_calibrated_control_loop_overhead_and_infers_transitions
                 fake_clock_ns.fetch_add(gross_ns, std::memory_order_relaxed);
                 return SliceExecution{true, 1000ULL, "expected_ok", ""};
             };
-            w.run_control_slice = [&](PreparedWorkload&) {
+            w.run_control_slice = [&](PreparedWorkload&, const std::function<std::uint64_t()>&) {
                 if (runner.in_timed_slice()) {
                     ctrl_saw_timed_slice.store(true, std::memory_order_relaxed);
                 }

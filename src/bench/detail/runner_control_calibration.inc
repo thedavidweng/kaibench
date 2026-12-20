@@ -19,19 +19,20 @@
                 std::lock_guard presentation_lock(presentation_mutex);
                 TimedSliceGuard slice_guard(in_timed_slice);
                 tc0 = hooks.now_ns();
-                const ControlSliceResult control = w.run_control_slice(*prepared);
+                const ControlSliceResult control = w.run_control_slice(*prepared, hooks.now_ns);
                 tc1 = hooks.now_ns();
                 const std::uint64_t measured_ns = (tc1 > tc0) ? (tc1 - tc0) : 0ULL;
-                if (control.measured_work_completed == 0ULL ||
-                    control.logical_work_completed < control.measured_work_completed) {
-                    ctrl_durs.push_back(measured_ns);
-                } else if (control.logical_work_completed == control.measured_work_completed) {
+                if (control.full_duration_ns.has_value()) {
+                    ctrl_durs.push_back(*control.full_duration_ns);
+                } else if (control.measured_work_completed == 0ULL ||
+                           control.logical_work_completed <= control.measured_work_completed) {
                     ctrl_durs.push_back(measured_ns);
                 } else {
-                    ctrl_durs.push_back(
-                        (measured_ns * control.logical_work_completed +
-                         control.measured_work_completed / 2ULL) /
-                        control.measured_work_completed);
+                    ctrl_durs.push_back(static_cast<std::uint64_t>(
+                        (static_cast<long double>(measured_ns) *
+                         static_cast<long double>(control.logical_work_completed) +
+                         static_cast<long double>(control.measured_work_completed) / 2.0L) /
+                        static_cast<long double>(control.measured_work_completed)));
                 }
             }
         }

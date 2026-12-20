@@ -168,10 +168,11 @@ KB_TEST(quick_and_standard_memory_suites_cover_bandwidth_and_sweep_with_validati
         KB_EXPECT_TRUE(dt_ns <= 500000000ULL);
 
         if (w.run_control_slice) {
-            const ControlSliceResult ctrl = w.run_control_slice(*prepared);
+            const ControlSliceResult ctrl = w.run_control_slice(*prepared, now_ns);
             KB_EXPECT_EQ(ctrl.logical_work_completed, w.spec.work_count);
             KB_EXPECT_TRUE(ctrl.measured_work_completed > 0ULL);
             KB_EXPECT_TRUE(ctrl.measured_work_completed <= ctrl.logical_work_completed / 7ULL);
+            KB_EXPECT_TRUE(ctrl.full_duration_ns.has_value());
         }
 
         const ValidationReport ok_val = w.validate(*prepared, exec);
