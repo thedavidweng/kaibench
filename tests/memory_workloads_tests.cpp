@@ -173,6 +173,18 @@ KB_TEST(quick_and_standard_memory_suites_cover_bandwidth_and_sweep_with_validati
             KB_EXPECT_TRUE(ctrl.measured_work_completed > 0ULL);
             KB_EXPECT_TRUE(ctrl.measured_work_completed <= ctrl.logical_work_completed / 7ULL);
             KB_EXPECT_TRUE(ctrl.full_duration_ns.has_value());
+            if (w.spec.test_id == "mem.latency.16k") {
+                const std::uint64_t scripted_times[] = {1000ULL, 1100ULL, 1200ULL, 2000ULL};
+                std::uint32_t time_index = 0U;
+                const auto scripted_now = [&]() -> std::uint64_t {
+                    return scripted_times[std::min<std::uint32_t>(time_index++, 3U)];
+                };
+                const ControlSliceResult scripted =
+                    w.run_control_slice(*prepared, scripted_now);
+                KB_EXPECT_TRUE(scripted.full_duration_ns.has_value());
+                KB_EXPECT_TRUE(*scripted.full_duration_ns > 5500ULL);
+                KB_EXPECT_TRUE(*scripted.full_duration_ns < 6100ULL);
+            }
         }
 
         const ValidationReport ok_val = w.validate(*prepared, exec);

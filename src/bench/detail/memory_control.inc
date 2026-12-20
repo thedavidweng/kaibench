@@ -4,11 +4,13 @@
             constexpr std::uint32_t kCalibrationFractionShift = 3U;
             std::uintptr_t v = 1U;
 
+            volatile std::uint32_t zero_iters_source = 0U;
+            const std::uint32_t zero_iters = zero_iters_source;
             auto run_zero_structure = [&] {
                 for (std::uint32_t b = 0; b < p.sub_batches; ++b) {
                     for (std::uint32_t left = p.outer_iters; left > 0U;) {
                         const auto full_chunk = std::min(left, kChasePollIntervalIters);
-                        v = kernel_chase_control(v, 0U);
+                        v = kernel_chase_control(v, zero_iters);
                         left -= full_chunk;
                     }
                 }
