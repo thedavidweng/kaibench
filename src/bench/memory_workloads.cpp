@@ -714,19 +714,7 @@ std::vector<CpuWorkloadOps> build_p0_memory_suite(RunProfile profile,
             ex.actual_digest = std::to_string(static_cast<std::uint64_t>(idx_diff));
             return ex;
         };
-        w.run_control_slice = [](PreparedWorkload& base) -> std::uint64_t {
-            auto& p = static_cast<ChasePrepared&>(base);
-            std::uintptr_t v = 1U;
-            for (std::uint32_t b = 0; b < p.sub_batches; ++b) {
-                for (std::uint32_t left = p.outer_iters; left > 0U;) {
-                    const auto chunk = std::min(left, kChasePollIntervalIters);
-                    v = kernel_chase_control(v, chunk);
-                    left -= chunk;
-                }
-            }
-            p.control_sink = v;
-            return p.total_steps;
-        };
+#include "bench/detail/memory_control.inc"
         w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
             const auto& p = static_cast<const ChasePrepared&>(base);
             return validate_digest_match(std::to_string(p.expected_final_idx),
