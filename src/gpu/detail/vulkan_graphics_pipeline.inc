@@ -211,7 +211,8 @@
                 break;
         }
 
-        const bool pipelined = frames > 1U && ensure_frame_resources(frames, use_ts) == std::nullopt;
+        const bool pipelined =
+            use_ts && frames > 1U && ensure_frame_resources(frames, use_ts) == std::nullopt;
 
         std::vector<std::uint64_t> submit_t_submit(frames, 0ULL);
         std::vector<std::uint64_t> submit_cpu_record(frames, 0ULL);
