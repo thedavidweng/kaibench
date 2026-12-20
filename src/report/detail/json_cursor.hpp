@@ -710,7 +710,16 @@ public:
                     case 't':
                         break;
                     case 'u': {
-                        if (!parse_hex_quad().has_value()) {
+                        auto code = parse_hex_quad();
+                        if (code && *code >= 0xD800U && *code <= 0xDBFFU &&
+                            s_.substr(pos_, 2) == "\\u") {
+                            pos_ += 2;
+                            const auto low = parse_hex_quad();
+                            if (low && *low >= 0xDC00U && *low <= 0xDFFFU) {
+                                *code = 0x10000U + ((*code - 0xD800U) << 10U) + (*low - 0xDC00U);
+                            }
+                        }
+                        if (!code || (*code >= 0xD800U && *code <= 0xDFFFU)) {
                             return fail("Invalid JSON Unicode escape");
                         }
                         break;
