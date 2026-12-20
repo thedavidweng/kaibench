@@ -1798,6 +1798,24 @@ public:
         rc = vkBeginCommandBuffer(cb, &bi);
         if (rc != VK_SUCCESS) return static_cast<std::int32_t>(rc);
 
+        if (frame_idx > 0U) {
+            VkMemoryBarrier frame_order{VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                        nullptr,
+                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                            VK_ACCESS_SHADER_READ_BIT};
+            vkCmdPipelineBarrier(cb,
+                                 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                                 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                                 0U,
+                                 1U,
+                                 &frame_order,
+                                 0U,
+                                 nullptr,
+                                 0U,
+                                 nullptr);
+        }
+
         VkQueryPool qp = from_handle<VkQueryPool>(query_pool);
         if (use_ts) {
             vkCmdResetQueryPool(cb, qp, 0U, 2U);
