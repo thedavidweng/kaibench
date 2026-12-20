@@ -153,7 +153,7 @@ CpuWorkloadOps make_cpu_stress_workload(std::uint32_t preset_seconds,
     op.spec = WorkloadSpec{
         "stress.cpu.sustained",
         "CPU Sustained Stress (" + std::to_string(preset_seconds / 60U) + "m)",
-        "1.0",
+        "1.1",
         "stress-cpu:fma32:e=" + std::to_string(elements) + ":i=" + std::to_string(iterations) +
             ":p=" + std::to_string(preset_seconds),
         "fp32",
