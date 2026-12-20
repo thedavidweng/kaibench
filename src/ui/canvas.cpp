@@ -1,8 +1,11 @@
 #include "ui/canvas.hpp"
 
+#include "ui/detail/span_raster.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace kaibench::ui {
 
@@ -105,6 +108,7 @@ void rasterize_ssaa_box(Canvas& canvas,
     const std::int32_t cx1 = std::min<std::int32_t>(canvas.width_px(), bx1);
     const std::int32_t cy1 = std::min<std::int32_t>(canvas.height_px(), by1);
     for (std::int32_t py = cy0; py < cy1; ++py) {
+        std::int32_t run_start = -1;
         for (std::int32_t px = cx0; px < cx1; ++px) {
             bool fully_inside = false;
             if (circle_reject != nullptr) {
@@ -114,6 +118,10 @@ void rasterize_ssaa_box(Canvas& canvas,
                 const bool inside_hole =
                     circle_reject->inner2 > 0 && bounds.farthest2 < circle_reject->inner2;
                 if (outside_outer || inside_hole) {
+                    if (run_start >= 0) {
+                        canvas.blend_full_span_px(run_start, px, py, color);
+                        run_start = -1;
+                    }
                     continue;
                 }
                 const bool clear_of_hole =
@@ -133,9 +141,22 @@ void rasterize_ssaa_box(Canvas& canvas,
                     }
                 }
             }
+            if (hits == 16) {
+                if (run_start < 0) {
+                    run_start = px;
+                }
+                continue;
+            }
+            if (run_start >= 0) {
+                canvas.blend_full_span_px(run_start, px, py, color);
+                run_start = -1;
+            }
             if (hits > 0) {
                 canvas.blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
             }
+        }
+        if (run_start >= 0) {
+            canvas.blend_full_span_px(run_start, cx1, py, color);
         }
     }
 }
@@ -291,6 +312,29 @@ void Canvas::blend_pixel_px(std::int32_t x,
         color, coverage);
 }
 
+void Canvas::blend_full_span_px(std::int32_t x0,
+                                std::int32_t x1,
+                                std::int32_t y,
+                                Color color) noexcept {
+    if (pixels_ == nullptr || x0 >= x1 || y < 0 || y >= height_px_ || stride_pixels_ < width_px_) {
+        return;
+    }
+    const std::int32_t cx0 = std::max<std::int32_t>(0, x0);
+    const std::int32_t cx1 = std::min<std::int32_t>(width_px_, x1);
+    if (cx0 >= cx1) {
+        return;
+    }
+    std::uint32_t* row =
+        pixels_ + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride_pixels_);
+    if (color.a == 255U) {
+        detail::fill_span_words(row, cx0, cx1, color.to_abgr8888());
+        return;
+    }
+    for (std::int32_t px = cx0; px < cx1; ++px) {
+        blend_uncovered_px(row[px], color, 255U);
+    }
+}
+
 void Canvas::blend_mask_px(std::int32_t x,
                            std::int32_t y,
                            std::int32_t w,
@@ -347,7 +391,7 @@ void Canvas::fill_rect_px(std::int32_t x,
     for (std::int32_t py = y0; py < y1; ++py) {
         std::uint32_t* row =
             pixels_ + static_cast<std::size_t>(py) * static_cast<std::size_t>(stride_pixels_);
-        std::fill(row + x0, row + x1, packed);
+        detail::fill_span_words(row, x0, x1, packed);
     }
 }
 
@@ -517,9 +561,82 @@ void Canvas::fill_logical_circle(std::int32_t cx,
         const std::int64_t ddy = sy8 - cy8;
         return ddx * ddx + ddy * ddy <= r2;
     };
-    const CircleRejection8 reject{cx8, cy8, r2, 0};
-    rasterize_ssaa_box(*this, pcx - pr - 1, pcy - pr - 1, pcx + pr + 2, pcy + pr + 2,
-                       color, contains, &reject);
+
+    // Scanline spans: per row, the fully-inside pixel columns form one contiguous run
+    // derived analytically from the same farthest-sample-corner test the SSAA edge path
+    // uses, so interior pixels word-fill and only edge spans blend per sample.
+    const std::int32_t cx0 = std::max<std::int32_t>(0, pcx - pr - 1);
+    const std::int32_t cy0 = std::max<std::int32_t>(0, pcy - pr - 1);
+    const std::int32_t cx1 = std::min<std::int32_t>(width_px_, pcx + pr + 2);
+    const std::int32_t cy1 = std::min<std::int32_t>(height_px_, pcy + pr + 2);
+    // A pixel can only contribute when one of its samples sits within r8 of the
+    // center horizontally, so edge blending never scans columns outside this range.
+    const std::int32_t scan_lo =
+        std::clamp<std::int32_t>(static_cast<std::int32_t>(detail::ceil_div8(cx8 - pr8 - 7)),
+                                 cx0, cx1);
+    const std::int32_t scan_hi =
+        std::clamp<std::int32_t>(static_cast<std::int32_t>(detail::floor_div8(cx8 + pr8 - 1)) + 1,
+                                 cx0, cx1);
+    for (std::int32_t py = cy0; py < cy1; ++py) {
+        const std::int64_t y0 = static_cast<std::int64_t>(py) * 8 + 1;
+        const std::int64_t y1v = y0 + 6;
+        const std::int64_t nearest_y = std::clamp(cy8, y0, y1v);
+        const std::int64_t ndy = cy8 - nearest_y;
+        const std::int64_t fdy =
+            std::max(std::llabs(cy8 - y0), std::llabs(cy8 - y1v));
+        if (ndy * ndy > r2) {
+            continue;
+        }
+        std::int32_t span_lo = cx1;
+        std::int32_t span_hi = cx0;
+        if (fdy * fdy <= r2) {
+            const std::int64_t fx = detail::isqrt_floor(r2 - fdy * fdy);
+            const std::int64_t x0lo = cx8 - fx;
+            const std::int64_t x0hi = cx8 + fx - 6;
+            if (x0lo <= x0hi) {
+                span_lo = static_cast<std::int32_t>(detail::ceil_div8(x0lo - 1));
+                span_hi = static_cast<std::int32_t>(detail::floor_div8(x0hi - 1)) + 1;
+                span_lo = std::clamp(span_lo, cx0, cx1);
+                span_hi = std::clamp(span_hi, cx0, cx1);
+                if (span_lo < span_hi) {
+                    blend_full_span_px(span_lo, span_hi, py, color);
+                }
+            } else {
+                span_lo = cx1;
+                span_hi = cx0;
+            }
+        }
+        if (span_lo >= span_hi) {
+            // No interior run: scan the whole contributing range once on the left.
+            span_lo = scan_hi;
+            span_hi = scan_hi;
+        }
+        const std::int32_t edge_right = std::max(span_hi, scan_lo);
+        const std::int32_t edge_left_end = std::min(span_lo, scan_hi);
+        const std::pair<std::int32_t, std::int32_t> edges[2] = {
+            {scan_lo, edge_left_end}, {edge_right, scan_hi}};
+        for (const auto& edge : edges) {
+            for (std::int32_t px = edge.first; px < edge.second; ++px) {
+                const DistanceBounds8 bounds = circle_sample_distance_bounds8(px, py, cx8, cy8);
+                if (bounds.nearest2 > r2) {
+                    continue;
+                }
+                int hits = 0;
+                for (int sy = 0; sy < 4; ++sy) {
+                    const std::int64_t sy8 = static_cast<std::int64_t>(py) * 8 + sy * 2 + 1;
+                    for (int sx = 0; sx < 4; ++sx) {
+                        const std::int64_t sx8 = static_cast<std::int64_t>(px) * 8 + sx * 2 + 1;
+                        if (contains(sx8, sy8)) {
+                            ++hits;
+                        }
+                    }
+                }
+                if (hits > 0) {
+                    blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
+                }
+            }
+        }
+    }
 }
 
 void Canvas::draw_logical_circle(std::int32_t cx,

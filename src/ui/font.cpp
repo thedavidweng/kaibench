@@ -1,6 +1,7 @@
 #include "ui/font.hpp"
 
 #include "i18n/language.hpp"
+#include "ui/detail/text_layout_cache.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -185,7 +186,9 @@ std::int32_t size_px_for(const Canvas& canvas, std::int32_t logical_y, std::int3
     return std::max(1, canvas.scale_y(logical_y + size) - canvas.scale_y(logical_y));
 }
 
-std::int32_t measure_px(std::string_view text, std::int32_t size_px) {
+detail::TextLayoutCache<std::int32_t>& measure_cache();
+
+std::int32_t measure_px_uncached(std::string_view text, std::int32_t size_px) {
     std::int32_t width = 0;
     std::size_t pos = 0U;
     std::optional<FontSlot> active_slot;
@@ -194,6 +197,16 @@ std::int32_t measure_px(std::string_view text, std::int32_t size_px) {
         active_slot = resolved.slot;
         width += resolved.glyph.advance;
     }
+    return width;
+}
+
+std::int32_t measure_px(std::string_view text, std::int32_t size_px) {
+    const auto language = static_cast<std::uint8_t>(i18n::current_language());
+    if (const std::int32_t* hit = measure_cache().find(language, size_px, -1, text)) {
+        return *hit;
+    }
+    const std::int32_t width = measure_px_uncached(text, size_px);
+    measure_cache().store(language, size_px, -1, text, width);
     return width;
 }
 
@@ -224,8 +237,18 @@ struct FittedText {
     std::int32_t width_px{0};
 };
 
+detail::TextLayoutCache<FittedText>& fit_cache() {
+    static detail::TextLayoutCache<FittedText> cache;
+    return cache;
+}
+
+detail::TextLayoutCache<std::int32_t>& measure_cache() {
+    static detail::TextLayoutCache<std::int32_t> cache;
+    return cache;
+}
+
 /// Measures once, keeping the longest prefix that leaves room for an ellipsis when needed.
-FittedText fit_px(std::string_view text, std::int32_t size_px, std::int32_t max_px) {
+FittedText fit_px_uncached(std::string_view text, std::int32_t size_px, std::int32_t max_px) {
     const std::int32_t ellipsis_width = measure_px(kEllipsis, size_px);
     std::int32_t width = 0;
     std::int32_t fitting_width = 0;
@@ -248,6 +271,16 @@ FittedText fit_px(std::string_view text, std::int32_t size_px, std::int32_t max_
         return {};
     }
     return {fitting, true, fitting_width + ellipsis_width};
+}
+
+FittedText fit_px(std::string_view text, std::int32_t size_px, std::int32_t max_px) {
+    const auto language = static_cast<std::uint8_t>(i18n::current_language());
+    if (const FittedText* hit = fit_cache().find(language, size_px, max_px, text)) {
+        return *hit;
+    }
+    const FittedText result = fit_px_uncached(text, size_px, max_px);
+    fit_cache().store(language, size_px, max_px, text, result);
+    return result;
 }
 
 void draw_fitted_px(Canvas& canvas,
