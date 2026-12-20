@@ -19,6 +19,22 @@ using i18n::Str;
 using i18n::tr;
 using i18n::tr_fmt;
 
+// Reusable append buffer for multi-part comparison keys and labels: chained
+// operator+ allocates one temporary per concatenation, while this builder
+// amortizes to a single allocation for the produced key.
+class KeyScratch {
+public:
+    template <typename... Parts>
+    std::string join(const Parts&... parts) {
+        buf_.clear();
+        (buf_.append(parts), ...);
+        return buf_;
+    }
+
+private:
+    std::string buf_;
+};
+
 std::string format_signed_2(double v) {
     char buf[48];
     std::snprintf(buf, sizeof(buf), "%+.2f", v);
@@ -470,7 +486,7 @@ void append_host_profile_items(const BenchmarkReport& report_a,
                          std::string left, std::string right, std::string status_a,
                          std::string status_b, std::string reason = {}, std::string note = {}) {
         SubtestComparison item{};
-        item.test_id = "host_profile." + id;
+        item.test_id = KeyScratch().join("host_profile.", id);
         item.display_name = std::move(name);
         item.suite = "host_profile";
         item.unit = std::move(unit);
@@ -533,6 +549,7 @@ void append_host_profile_items(const BenchmarkReport& report_a,
                                 known_capability_status(left) && known_capability_status(right)
                                     ? "" : "unknown probe"));
     };
+    KeyScratch keys;
     const auto measure = [&](std::string id, std::string name, const char* unit,
                              auto left, auto right, std::string status_a, std::string status_b,
                              std::string reason = {}, std::string note = {}) {
@@ -601,11 +618,11 @@ void append_host_profile_items(const BenchmarkReport& report_a,
         const std::string prefix = startup ? "startup." : "";
         const std::string label = std::string(tr(startup ? Str::HostPhaseStartup : Str::HostPhasePostInit)) + " · ";
         const auto add_probe = [&](const char* id, const char* name, const char* unit, auto member) {
-            probe(prefix + id, label + name, unit, left.*member, right.*member);
+            probe(keys.join(prefix, id), keys.join(label, name), unit, left.*member, right.*member);
         };
         add_probe("physical_total", tr(Str::HostRowPhysical), "bytes", &HostSnapshot::physical_memory_bytes);
         add_probe("physical_used", tr(Str::HostRowUsed), "bytes", &HostSnapshot::physical_memory_used_bytes);
-        derived(prefix + "physical_remaining", label + tr(Str::HostRowRemaining), "bytes",
+        derived(keys.join(prefix, "physical_remaining"), keys.join(label, tr(Str::HostRowRemaining)), "bytes",
                 remaining_budget(left), remaining_budget(right),
                 left.physical_memory_remaining_bytes.status, right.physical_memory_remaining_bytes.status);
         add_probe("non_system_total", tr(Str::HostRowNonSystem), "bytes", &HostSnapshot::non_system_memory_bytes);
@@ -617,7 +634,7 @@ void append_host_profile_items(const BenchmarkReport& report_a,
             probe("kaibench_footprint", tr(Str::HostRowFootprint), "bytes", a.kaibench_footprint_bytes,
                   b.kaibench_footprint_bytes);
         }
-        derived(prefix + "core_count", label + tr(Str::HostRowCoreCount), "count", observed_core_count(left),
+        derived(keys.join(prefix, "core_count"), keys.join(label, tr(Str::HostRowCoreCount)), "count", observed_core_count(left),
                 observed_core_count(right), left.core_count.status, right.core_count.status);
         add_probe("preferred_core", tr(Str::HostRowPreferred), "core_id", &HostSnapshot::preferred_core);
         add_probe("core_mask", tr(Str::HostRowCoreMask), "bitmask", &HostSnapshot::core_mask);
@@ -629,8 +646,8 @@ void append_host_profile_items(const BenchmarkReport& report_a,
 
         const auto add_limit = [&](std::string id, std::string name, const char* unit,
                                    const HostKernelLimit& lhs, const HostKernelLimit& rhs) {
-            probe(prefix + id + "_limit", label + name + " · " + tr(Str::HostCmpLimit), unit, lhs.limit, rhs.limit);
-            probe(prefix + id + "_current", label + name + " · " + tr(Str::HostCmpCurrent), unit, lhs.current, rhs.current);
+            probe(keys.join(prefix, id, "_limit"), keys.join(label, name, " · ", tr(Str::HostCmpLimit)), unit, lhs.limit, rhs.limit);
+            probe(keys.join(prefix, id, "_current"), keys.join(label, name, " · ", tr(Str::HostCmpCurrent)), unit, lhs.current, rhs.current);
         };
         add_limit("thread", tr(Str::HostCmpThreads), "count", left.thread_limit, right.thread_limit);
         add_limit("event", tr(Str::HostCmpEvents), "count", left.event_limit, right.event_limit);
@@ -658,7 +675,7 @@ void append_host_profile_items(const BenchmarkReport& report_a,
                         reason = "alignment or margin mismatch";
                     }
                 }
-                measure(prefix + key, label + title, unit, ls == "ok" ? lv : std::nullopt,
+                measure(keys.join(prefix, key), keys.join(label, title), unit, ls == "ok" ? lv : std::nullopt,
                         rs == "ok" ? rv : std::nullopt, ls, rs, std::move(reason));
             };
             add(id + "_mapped", name + " · " + tr(Str::HostRowMapped), "bytes", lhs.mapped_bytes, rhs.mapped_bytes);
@@ -671,13 +688,13 @@ void append_host_profile_items(const BenchmarkReport& report_a,
         };
         const auto& la = left.address_space;
         const auto& ra = right.address_space;
-        derived(prefix + "process_total", label + tr(Str::HostRegionProcess) + " · " + tr(Str::HostRowSize), "bytes",
+        derived(keys.join(prefix, "process_total"), keys.join(label, tr(Str::HostRegionProcess), " · ", tr(Str::HostRowSize)), "bytes",
                 complete_space_value(la, la.total_bytes), complete_space_value(ra, ra.total_bytes),
                 la.status, ra.status);
         space(la, ra, "process", tr(Str::HostRegionProcess), "largest_unmapped", "aligned_free");
         const auto region = [&](std::string id, std::string name, const HostVirtualRegion& lhs,
                                 const HostVirtualRegion& rhs) {
-            measure(prefix + id + "_size", label + name + " · " + tr(Str::HostRowSize), "bytes", lhs.size, rhs.size,
+            measure(keys.join(prefix, id, "_size"), keys.join(label, name, " · ", tr(Str::HostRowSize)), "bytes", lhs.size, rhs.size,
                     probe_state(lhs.status), probe_state(rhs.status));
             space(lhs, rhs, id, name, id + "_largest", id + "_aligned",
                   lhs.alignment_parameters_known && rhs.alignment_parameters_known);

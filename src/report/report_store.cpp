@@ -1,5 +1,6 @@
 #include "report/report_store.hpp"
 #include "report/json_v1.hpp"
+#include "report/detail/json_cursor.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -207,6 +209,9 @@ detail::AtomicWriteOps default_atomic_write_ops() noexcept {
         &default_remove_path,
     };
 }
+
+#include "detail/report_summary.inc"
+#include "detail/history_index.inc"
 
 }  // namespace
 
@@ -578,10 +583,57 @@ HistoryLoadResult list_saved_reports(const std::string& directory,
                       return a.filename().string() < b.filename().string();
                   });
 
+        std::vector<std::string> scanned_paths;
         for (const auto& p : json_files) {
+            const std::string path_str = p.string();
+            scanned_paths.push_back(path_str);
+
+            std::error_code stat_ec;
+            const auto fsize = std::filesystem::file_size(p, stat_ec);
+            std::error_code mt_ec;
+            const std::int64_t mtime_ns = file_mtime_ns(p, mt_ec);
+            const bool stat_ok = !stat_ec && !mt_ec;
+
             bench::BenchmarkReport rep{};
-            std::string parse_err;
-            if (!read_report_file(p.string(), rep, parse_err) || !is_valid_kaibench_report(rep)) {
+            bool valid = false;
+            bool cached = false;
+            if (stat_ok) {
+                cached = HistoryIndex::instance().lookup(path_str, fsize, mtime_ns, valid, rep);
+            }
+            if (!cached) {
+                std::string contents;
+                {
+                    std::ifstream ifs(p, std::ios::binary);
+                    if (ifs.is_open() && stat_ok &&
+                        fsize <= static_cast<std::uintmax_t>(
+                                     std::numeric_limits<std::streamsize>::max())) {
+                        contents.assign(std::istreambuf_iterator<char>(ifs),
+                                        std::istreambuf_iterator<char>());
+                    }
+                }
+                if (!contents.empty() || (stat_ok && fsize == 0)) {
+                    ReportSummary summary{};
+                    bool parsed = false;
+                    std::string parse_err;
+                    if (read_report_summary_v1(contents, summary) && summary.wellformed &&
+                        (summary.schema_version != "1.0" || summary.run_id.empty())) {
+                        parsed = false;
+                    } else {
+                        bench::BenchmarkReport full{};
+                        parsed = deserialize_report_json_v1(contents, full, parse_err) &&
+                                 is_valid_kaibench_report(full);
+                        if (parsed) {
+                            rep = std::move(full);
+                        }
+                    }
+                    valid = parsed;
+                }
+                if (stat_ok) {
+                    HistoryIndex::instance().store(path_str, fsize, mtime_ns, valid, rep);
+                }
+            }
+
+            if (!valid) {
                 out.skipped_files.push_back(p.filename().string());
                 continue;
             }
@@ -631,6 +683,13 @@ HistoryLoadResult list_saved_reports(const std::string& directory,
             }
             out.entries.push_back(std::move(entry));
         }
+
+        std::string dir_prefix = dir;
+        while (dir_prefix.size() > 1 && dir_prefix.back() == '/') {
+            dir_prefix.pop_back();
+        }
+        dir_prefix += '/';
+        HistoryIndex::instance().prune(dir_prefix, scanned_paths);
     };
 
     scan_dir(directory, /*is_legacy=*/false);
