@@ -1,4 +1,5 @@
 #include "bench/stress_workloads.hpp"
+#include "bench/detail/persistent_worker_pool.hpp"
 #include "bench/gpu_workloads.hpp"
 #include "compiled_shaders.hpp"
 
@@ -109,6 +110,11 @@ struct CpuStressPrepared : PreparedWorkload {
     double expected_per_thread_sum{0.0};
     std::uint64_t work_flops{0};
     bool inject_corruption{false};
+    detail::PersistentWorkerPool pool;
+
+    explicit CpuStressPrepared(std::uint32_t threads) : pool(threads) {}
+
+    ~CpuStressPrepared() override { pool.stop(); }
 };
 
 struct GpuStressPrepared : PreparedWorkload {
@@ -147,7 +153,7 @@ CpuWorkloadOps make_cpu_stress_workload(std::uint32_t preset_seconds,
     op.spec = WorkloadSpec{
         "stress.cpu.sustained",
         "CPU Sustained Stress (" + std::to_string(preset_seconds / 60U) + "m)",
-        "1.0",
+        "1.1",
         "stress-cpu:fma32:e=" + std::to_string(elements) + ":i=" + std::to_string(iterations) +
             ":p=" + std::to_string(preset_seconds),
         "fp32",
@@ -169,8 +175,8 @@ CpuWorkloadOps make_cpu_stress_workload(std::uint32_t preset_seconds,
         sm,
     };
 
-    op.prepare = [elements, iterations, threads, work_flops, opts](std::string&) {
-        auto st = std::make_unique<CpuStressPrepared>();
+    op.prepare = [elements, iterations, threads, work_flops, opts](std::string& error_out) -> std::unique_ptr<PreparedWorkload> {
+        auto st = std::make_unique<CpuStressPrepared>(threads);
         st->elements = elements;
         st->iterations = iterations;
         st->rounds = kRounds;
@@ -186,6 +192,9 @@ CpuWorkloadOps make_cpu_stress_workload(std::uint32_t preset_seconds,
                 reference_fma_fp32_element(st->input[i], iterations, kScale, kBias));
         }
         st->expected_per_thread_sum = single_round_sum * static_cast<double>(kRounds);
+        if (!st->pool.start(error_out)) {
+            return nullptr;
+        }
         return st;
     };
 
@@ -199,47 +208,36 @@ CpuWorkloadOps make_cpu_stress_workload(std::uint32_t preset_seconds,
         std::atomic<bool> cancelled_inner{false};
 
         StressBarrier barrier(st.thread_count);
-        std::vector<std::thread> workers;
-        workers.reserve(st.thread_count);
-        try {
-            for (std::uint32_t tid = 0U; tid < st.thread_count; ++tid) {
+        const bool dispatched = st.pool.dispatch([&](std::uint32_t tid) {
+            try {
                 const std::int32_t core =
                     target_cores.empty() ? static_cast<std::int32_t>(tid)
                                          : target_cores[tid % target_cores.size()];
-                workers.emplace_back([&, tid, core] {
-                    try {
-                        if (!cancel_flag.load(std::memory_order_relaxed) && pin_fn) {
-                            std::uint32_t b = 0U, a = 0U;
-                            bool pinned = false;
-                            StructuredError err{};
-                            pin_fn(core, b, a, pinned, err);
-                        }
-                        if (!barrier.wait()) return;
-                        double acc = 0.0;
-                        for (std::uint32_t r = 0U; r < st.rounds; ++r) {
-                            if (cancel_flag.load(std::memory_order_relaxed)) {
-                                cancelled_inner.store(true, std::memory_order_relaxed);
-                                return;
-                            }
-                            for (std::uint32_t i = 0U; i < st.elements; ++i) {
-                                acc += static_cast<double>(eval_cpu_fma_element(
-                                    st.input[i], st.iterations, kScale, kBias));
-                            }
-                        }
-                        st.thread_sums[tid] = acc;
-                    } catch (...) {
-                        barrier.abort();
+                if (!cancel_flag.load(std::memory_order_relaxed) && pin_fn) {
+                    std::uint32_t b = 0U, a = 0U;
+                    bool pinned = false;
+                    StructuredError err{};
+                    pin_fn(core, b, a, pinned, err);
+                }
+                if (!barrier.wait()) return;
+                double acc = 0.0;
+                for (std::uint32_t r = 0U; r < st.rounds; ++r) {
+                    if (cancel_flag.load(std::memory_order_relaxed)) {
+                        cancelled_inner.store(true, std::memory_order_relaxed);
+                        return;
                     }
-                });
+                    for (std::uint32_t i = 0U; i < st.elements; ++i) {
+                        acc += static_cast<double>(eval_cpu_fma_element(
+                            st.input[i], st.iterations, kScale, kBias));
+                    }
+                }
+                st.thread_sums[tid] = acc;
+            } catch (...) {
+                barrier.abort();
             }
-        } catch (const std::system_error&) {
-            barrier.abort();
-        }
-        for (auto& th : workers) {
-            th.join();
-        }
+        });
 
-        if (barrier.aborted()) {
+        if (!dispatched || barrier.aborted()) {
             ex.error_reason = "CPU stress worker thread execution failed";
             return ex;
         }

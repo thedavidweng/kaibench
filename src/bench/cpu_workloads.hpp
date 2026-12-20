@@ -76,6 +76,12 @@ struct SliceExecution {
     std::vector<WorkerCoreSample> worker_observations{};
 };
 
+struct ControlSliceResult {
+    std::uint64_t logical_work_completed{0};
+    std::uint64_t measured_work_completed{0};
+    std::optional<std::uint64_t> full_duration_ns{};
+};
+
 struct CpuWorkloadOps {
     WorkloadSpec spec{};
     std::function<std::unique_ptr<PreparedWorkload>(std::string& error_out)> prepare{};
@@ -84,7 +90,7 @@ struct CpuWorkloadOps {
                                  const std::function<void(std::int32_t, std::uint32_t&, std::uint32_t&, bool&, StructuredError&)>& worker_pin_fn,
                                  const std::atomic<bool>& cancel_flag)> run_slice{};
     std::function<ValidationReport(const PreparedWorkload& state, const SliceExecution& exec)> validate{};
-    std::function<std::uint64_t(PreparedWorkload& state)> run_control_slice{};
+    std::function<ControlSliceResult(PreparedWorkload& state, const std::function<std::uint64_t()>& now_ns)> run_control_slice{};
     std::function<bool(PreparedWorkload& state,
                        const std::vector<std::int32_t>& target_cores,
                        const std::function<void(std::int32_t, std::uint32_t&, std::uint32_t&, bool&, StructuredError&)>& worker_pin_fn,

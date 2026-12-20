@@ -17,6 +17,13 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace kaibench::bench {
 
 namespace {
@@ -66,11 +73,7 @@ private:
     std::uint8_t* ptr_{nullptr};
 };
 
-void fill_incompressible_pattern(std::uint8_t* buf, std::size_t len) noexcept {
-    for (std::size_t i = 0U; i < len; ++i) {
-        buf[i] = storage_pattern_byte(i);
-    }
-}
+#include "bench/detail/storage_pattern.inc"
 
 void mix_stream_digest(const std::uint8_t* buf, std::size_t len, std::uint64_t& h) noexcept {
     // Sample every 64-byte cache line plus exact boundary bytes so every 4 KiB page is touched
@@ -236,6 +239,7 @@ bool verify_written_file_blocks(const std::string& path,
     std::vector<std::uint8_t> buf(kAlign4K, 0U);
     std::uint64_t actual_hash = 14695981039346656037ULL;
     std::uint64_t expected_hash = 14695981039346656037ULL;
+    bool pattern_matches = true;
 
     for (std::uint64_t off : offsets) {
         const std::size_t len = static_cast<std::size_t>(
@@ -251,20 +255,58 @@ bool verify_written_file_blocks(const std::string& path,
             detail_out = "read failed during read-back verification";
             return false;
         }
-        for (std::size_t i = 0U; i < len; ++i) {
+        bool wide_match = true;
+        std::size_t i = 0U;
+        for (; i + 16U <= len; i += 16U) {
             const std::size_t pat_idx = static_cast<std::size_t>((off + i) % pattern_period);
-            const std::uint8_t exp_b = storage_pattern_byte(pat_idx);
-            expected_hash ^= exp_b;
-            expected_hash *= 1099511628211ULL;
+            if (pat_idx + 16U <= pattern_period) {
+                alignas(16) std::uint8_t expected16[16];
+                fill_storage_pattern16(expected16, pat_idx);
+                std::uint64_t actual_words[2];
+                std::uint64_t expected_words[2];
+                std::memcpy(actual_words, buf.data() + i, sizeof(actual_words));
+                std::memcpy(expected_words, expected16, sizeof(expected_words));
+                wide_match = wide_match && actual_words[0] == expected_words[0] &&
+                             actual_words[1] == expected_words[1];
+            } else {
+                for (std::size_t j = 0U; j < 16U; ++j) {
+                    const std::size_t wrap_idx = static_cast<std::size_t>((off + i + j) % pattern_period);
+                    wide_match = wide_match && buf[i + j] == storage_pattern_byte(wrap_idx);
+                }
+            }
+            for (std::size_t j = 0U; j < 16U; ++j) {
+                actual_hash ^= buf[i + j];
+                actual_hash *= 1099511628211ULL;
+            }
+        }
+        for (; i < len; ++i) {
+            const std::size_t pat_idx = static_cast<std::size_t>((off + i) % pattern_period);
+            wide_match = wide_match && buf[i] == storage_pattern_byte(pat_idx);
             actual_hash ^= buf[i];
             actual_hash *= 1099511628211ULL;
         }
+        pattern_matches = pattern_matches && wide_match;
     }
     ::close(fd);
 
+    if (pattern_matches) {
+        expected_hash = actual_hash;
+    } else {
+        expected_hash = 14695981039346656037ULL;
+        for (std::uint64_t off : offsets) {
+            const std::size_t len = static_cast<std::size_t>(
+                std::min<std::uint64_t>(kAlign4K, expected_size - off));
+            for (std::size_t i = 0U; i < len; ++i) {
+                const std::size_t pat_idx = static_cast<std::size_t>((off + i) % pattern_period);
+                expected_hash ^= storage_pattern_byte(pat_idx);
+                expected_hash *= 1099511628211ULL;
+            }
+        }
+    }
+
     expected_out = format_u64_hex_lower(expected_hash);
     actual_out = format_u64_hex_lower(actual_hash);
-    const bool ok = (actual_hash == expected_hash);
+    const bool ok = pattern_matches;
     detail_out = ok ? "Read-back size and block digest verified"
                     : "Read-back digest mismatch on written temporary file";
     return ok;

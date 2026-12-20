@@ -112,6 +112,51 @@ struct RunConfig {
     const platform::SystemProbeSnapshot& snap,
     std::string_view suite);
 
+class ImmutableReportSnapshot {
+    std::shared_ptr<const BenchmarkReport> report_;
+
+public:
+    explicit ImmutableReportSnapshot(std::shared_ptr<const BenchmarkReport> report)
+        : report_(std::move(report)),
+          schema_version(report_->schema_version),
+          run_id(report_->run_id),
+          suite(report_->suite),
+          profile(report_->profile),
+          status(report_->status),
+          created_at_utc(report_->created_at_utc),
+          created_at_epoch_s(report_->created_at_epoch_s),
+          started_at_ns(report_->started_at_ns),
+          finished_at_ns(report_->finished_at_ns),
+          build_info(report_->build_info),
+          environment(report_->environment),
+          probes(report_->probes),
+          results(report_->results),
+          errors(report_->errors),
+          inferences(report_->inferences),
+          host_profile(report_->host_profile) {}
+
+    const std::string& schema_version;
+    const std::string& run_id;
+    const std::string& suite;
+    const RunProfile& profile;
+    const RunStatus& status;
+    const std::string& created_at_utc;
+    const std::uint64_t& created_at_epoch_s;
+    const std::uint64_t& started_at_ns;
+    const std::uint64_t& finished_at_ns;
+    const BuildInfo& build_info;
+    const EnvironmentInfo& environment;
+    const platform::SystemProbeSnapshot& probes;
+    const std::vector<WorkloadResult>& results;
+    const std::vector<StructuredError>& errors;
+    const std::vector<CacheTransitionInference>& inferences;
+    const std::optional<platform::HostProfile>& host_profile;
+
+    [[nodiscard]] const BenchmarkReport& get() const noexcept { return *report_; }
+    operator const BenchmarkReport&() const noexcept { return *report_; }
+    [[nodiscard]] const BenchmarkReport* operator->() const noexcept { return report_.get(); }
+};
+
 /// UI-independent asynchronous benchmark runner with atomic cancellation and slice-freeze isolation.
 class BenchmarkRunner {
 public:
@@ -149,7 +194,7 @@ public:
     void wait();
 
     /// Returns the finished report (available once !is_running()).
-    [[nodiscard]] BenchmarkReport latest_report() const;
+    [[nodiscard]] ImmutableReportSnapshot latest_report() const;
 
 private:
     void execute_run(RunConfig config,
@@ -168,7 +213,7 @@ private:
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> in_timed_slice_{false};
     RunnerProgress progress_{};
-    BenchmarkReport latest_report_{};
+    std::shared_ptr<const BenchmarkReport> latest_report_{};
     std::uint64_t run_counter_{0};
 };
 

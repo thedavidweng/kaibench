@@ -424,12 +424,12 @@ KB_TEST(runner_subtracts_calibrated_control_loop_overhead_and_infers_transitions
                 fake_clock_ns.fetch_add(gross_ns, std::memory_order_relaxed);
                 return SliceExecution{true, 1000ULL, "expected_ok", ""};
             };
-            w.run_control_slice = [&](PreparedWorkload&) {
+            w.run_control_slice = [&](PreparedWorkload&, const std::function<std::uint64_t()>&) {
                 if (runner.in_timed_slice()) {
                     ctrl_saw_timed_slice.store(true, std::memory_order_relaxed);
                 }
-                fake_clock_ns.fetch_add(20000ULL, std::memory_order_relaxed);
-                return 1000ULL;
+                fake_clock_ns.fetch_add(2500ULL, std::memory_order_relaxed);
+                return ControlSliceResult{1000ULL, 125ULL};
             };
             w.validate = [](const PreparedWorkload&, const SliceExecution& ex) {
                 return validate_digest_match("expected_ok", ex.actual_digest, "chase");

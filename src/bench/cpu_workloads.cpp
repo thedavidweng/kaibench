@@ -1,4 +1,5 @@
 #include "bench/cpu_workloads.hpp"
+#include "bench/detail/persistent_worker_pool.hpp"
 #include "bench/stats.hpp"
 
 #include <zstd.h>
@@ -47,118 +48,7 @@ struct alignas(64) WorkerSlot {
     WorkerCoreSample observation{};
 };
 
-class PersistentWorkerPool {
-public:
-    explicit PersistentWorkerPool(std::uint32_t thread_count) : thread_count_(thread_count) {}
-
-    ~PersistentWorkerPool() {
-        stop();
-    }
-
-    PersistentWorkerPool(const PersistentWorkerPool&) = delete;
-    PersistentWorkerPool& operator=(const PersistentWorkerPool&) = delete;
-
-    bool start(std::string& error_out) {
-        if (started_) {
-            return true;
-        }
-        threads_.reserve(thread_count_);
-        try {
-            for (std::uint32_t index = 0; index < thread_count_; ++index) {
-                threads_.emplace_back([this, index] { worker_loop(index); });
-            }
-        } catch (const std::system_error& ex) {
-            error_out = std::string("Failed to spawn persistent worker threads: ") + ex.what();
-            stop();
-            return false;
-        }
-        started_ = true;
-        return true;
-    }
-
-    template <class Task>
-    bool dispatch(Task&& task) {
-        if (!started_ || threads_.size() != thread_count_) {
-            return false;
-        }
-        std::function<void(std::uint32_t)> fn = std::forward<Task>(task);
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            current_task_ = &fn;
-            active_remaining_ = thread_count_;
-            worker_exception_ = false;
-            ++epoch_;
-        }
-        cv_work_.notify_all();
-        {
-            std::unique_lock<std::mutex> lk(mtx_);
-            cv_done_.wait(lk, [this] { return active_remaining_ == 0U; });
-            current_task_ = nullptr;
-            return !worker_exception_;
-        }
-    }
-
-    void stop() noexcept {
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            stop_ = true;
-        }
-        cv_work_.notify_all();
-        for (auto& t : threads_) {
-            if (t.joinable()) {
-                t.join();
-            }
-        }
-        threads_.clear();
-        started_ = false;
-    }
-
-private:
-    void worker_loop(std::uint32_t index) {
-        std::uint64_t seen_epoch = 0ULL;
-        while (true) {
-            const std::function<void(std::uint32_t)>* task = nullptr;
-            {
-                std::unique_lock<std::mutex> lk(mtx_);
-                cv_work_.wait(lk, [&] { return stop_ || epoch_ != seen_epoch; });
-                if (stop_) {
-                    return;
-                }
-                seen_epoch = epoch_;
-                task = current_task_;
-            }
-            bool threw = false;
-            if (task != nullptr && *task) {
-                try {
-                    (*task)(index);
-                } catch (...) {
-                    threw = true;
-                }
-            }
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                if (threw) {
-                    worker_exception_ = true;
-                }
-                if (--active_remaining_ == 0U) {
-                    cv_done_.notify_one();
-                }
-            }
-        }
-    }
-
-    std::uint32_t thread_count_{1U};
-    std::mutex mtx_{};
-    std::condition_variable cv_work_{};
-    std::condition_variable cv_done_{};
-    std::uint64_t epoch_{0ULL};
-    std::uint32_t active_remaining_{0U};
-    bool stop_{false};
-    bool started_{false};
-    bool worker_exception_{false};
-    const std::function<void(std::uint32_t)>* current_task_{nullptr};
-    std::vector<std::thread> threads_{};
-};
+using detail::PersistentWorkerPool;
 
 void record_single_core_observation(SliceExecution& ex,
                                     const std::vector<std::int32_t>& target_cores,
