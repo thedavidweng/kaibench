@@ -72,6 +72,12 @@ public:
     void put_pixel_px(std::int32_t x, std::int32_t y, Color color) noexcept;
     /// Blends color over the existing pixel with coverage 0..255 (glyph antialiasing).
     void blend_pixel_px(std::int32_t x, std::int32_t y, Color color, std::uint8_t coverage) noexcept;
+    /// Blends a horizontal run of fully covered (coverage 255) pixels in row y,
+    /// word-filling when the color is opaque. x0 inclusive, x1 exclusive.
+    void blend_full_span_px(std::int32_t x0,
+                            std::int32_t x1,
+                            std::int32_t y,
+                            Color color) noexcept;
     /// Blends a row-major coverage mask, clipping the whole mask once before blending.
     void blend_mask_px(std::int32_t x,
                        std::int32_t y,
