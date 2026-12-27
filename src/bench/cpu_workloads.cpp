@@ -12,7 +12,6 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,8 +19,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <system_error>
-#include <thread>
 #include <vector>
 
 namespace kaibench::bench {
@@ -392,10 +389,10 @@ struct Sha256Prepared : CpuPreparedBase {
 };
 
 struct ZstdPrepared : CpuPreparedBase {
-    std::vector<std::uint8_t> raw_payload{};
+    std::shared_ptr<const std::vector<std::uint8_t>> raw_payload{};
     std::vector<std::uint8_t> ref_compressed{};
     std::vector<std::uint8_t> scratch_out{};
-    std::vector<std::uint8_t> verify_buf{};
+    mutable std::vector<std::uint8_t> verify_buf{};
     std::string expected_sha256{};
     std::uint32_t rounds{0};
     std::size_t last_compressed_size{0};
@@ -550,6 +547,64 @@ bool pin_multicore_workers(MultiCorePrepared& p,
     return true;
 }
 
+bool setup_multicore_worker_pool(PreparedWorkload& base,
+                                 const std::vector<std::int32_t>& target_cores,
+                                 const PinFn& pin_fn,
+                                 const ObserveCpuFn& observe_cpu_fn,
+                                 std::vector<WorkerCoreSample>* setup_observations_out,
+                                 std::string& error_out) {
+    auto& p = static_cast<MultiCorePrepared&>(base);
+    return pin_multicore_workers(
+        p, target_cores, pin_fn, observe_cpu_fn, setup_observations_out, error_out);
+}
+
+template <typename WorkerFn, typename FinishFn>
+SliceExecution run_multicore_persistent(PreparedWorkload& base,
+                                        const std::vector<std::int32_t>& target_cores,
+                                        const PinFn& pin_fn,
+                                        const std::atomic<bool>& cancel,
+                                        WorkerFn&& worker_fn,
+                                        FinishFn&& finish_fn) {
+    auto& p = static_cast<MultiCorePrepared&>(base);
+    SliceExecution ex{};
+    if (cancel.load(std::memory_order_relaxed)) {
+        ex.error_reason = "Cancelled";
+        return ex;
+    }
+    if (!p.workers_pinned) {
+        std::string pin_err;
+        if (!pin_multicore_workers(p, target_cores, pin_fn, p.observe_cpu_fn, nullptr, pin_err)) {
+            ex.error_reason = pin_err.empty() ? "Failed to pin persistent workers" : pin_err;
+            return ex;
+        }
+        if (cancel.load(std::memory_order_relaxed)) {
+            ex.error_reason = "Cancelled";
+            return ex;
+        }
+    }
+    const bool ran = p.pool.dispatch([&](std::uint32_t index) {
+        WorkerSlot& slot = p.slots[index];
+        const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : slot.pin_before_cpu;
+        worker_fn(p, slot, index, cancel);
+        const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : slot.pin_after_cpu;
+        slot.observation = finalize_worker_sample(index, slot, before_cpu, after_cpu);
+    });
+    if (!ran) {
+        ex.error_reason = "Failed to run benchmark workers";
+        return ex;
+    }
+    if (cancel.load(std::memory_order_relaxed)) {
+        ex.error_reason = "Cancelled";
+        return ex;
+    }
+    ex.worker_observations.reserve(p.threads);
+    for (std::uint32_t t = 0U; t < p.threads; ++t) {
+        ex.worker_observations.push_back(p.slots[t].observation);
+    }
+    finish_fn(p, ex);
+    return ex;
+}
+
 std::vector<std::uint8_t> build_deterministic_compressible_payload(std::size_t bytes) {
     std::vector<std::uint8_t> buf(bytes);
     static constexpr const char kPattern[] =
@@ -624,6 +679,394 @@ ValidationReport validate_fp_tolerance(double expected_sum,
     return rep;
 }
 
+// Interleaving independent seed chains exposes ILP while preserving each chain's exact recurrence.
+template <std::size_t LaneCount>
+std::vector<std::uint64_t> compute_integer_reference_lanes(
+    const std::vector<std::uint64_t>& seeds,
+    std::uint32_t inner) {
+    std::array<std::uint64_t, LaneCount> a{};
+    std::array<std::uint64_t, LaneCount> b{};
+    std::array<std::uint64_t, LaneCount> c{};
+    std::array<std::uint64_t, LaneCount> d{};
+    for (std::size_t i = 0U; i < LaneCount; ++i) {
+        a[i] = seeds[i] ^ 0x9e3779b97f4a7c15ULL;
+        b[i] = seeds[i] ^ 0xbf58476d1ce4e5b9ULL;
+        c[i] = seeds[i] ^ 0x94d049bb133111ebULL;
+        d[i] = seeds[i] ^ 0x2545f4914f6cdd1dULL;
+    }
+    for (std::uint32_t iteration = 0U; iteration < inner; ++iteration) {
+        for (std::size_t i = 0U; i < LaneCount; ++i) {
+            a[i] = rotl64(a[i] + 0x9e3779b97f4a7c15ULL, 13U) * 0xbf58476d1ce4e5b9ULL;
+            b[i] = rotl64(b[i] ^ a[i], 27U) + 0x94d049bb133111ebULL;
+            c[i] = (c[i] * 0x2545f4914f6cdd1dULL) ^ rotl64(b[i], 19U);
+            d[i] = rotl64(d[i] + c[i], 31U) ^ (a[i] >> 7U);
+            a[i] ^= d[i];
+        }
+    }
+    std::vector<std::uint64_t> results(LaneCount, 0ULL);
+    for (std::size_t i = 0U; i < LaneCount; ++i) {
+        results[i] = a[i] ^ b[i] ^ c[i] ^ d[i];
+    }
+    return results;
+}
+
+std::vector<std::uint64_t> compute_integer_reference_interleaved(
+    const std::vector<std::uint64_t>& seeds,
+    std::uint32_t inner) {
+    switch (seeds.size()) {
+    case 1U: return compute_integer_reference_lanes<1U>(seeds, inner);
+    case 2U: return compute_integer_reference_lanes<2U>(seeds, inner);
+    case 3U: return compute_integer_reference_lanes<3U>(seeds, inner);
+    case 4U: return compute_integer_reference_lanes<4U>(seeds, inner);
+    case 5U: return compute_integer_reference_lanes<5U>(seeds, inner);
+    case 6U: return compute_integer_reference_lanes<6U>(seeds, inner);
+    case 7U: return compute_integer_reference_lanes<7U>(seeds, inner);
+    case 8U: return compute_integer_reference_lanes<8U>(seeds, inner);
+    default: break;
+    }
+    std::vector<std::uint64_t> results;
+    results.reserve(seeds.size());
+    for (std::size_t offset = 0U; offset < seeds.size(); offset += 8U) {
+        const std::size_t count = std::min<std::size_t>(8U, seeds.size() - offset);
+        const std::vector<std::uint64_t> chunk(seeds.begin() + static_cast<std::ptrdiff_t>(offset),
+                                               seeds.begin() + static_cast<std::ptrdiff_t>(offset + count));
+        const auto chunk_results = compute_integer_reference_interleaved(chunk, inner);
+        results.insert(results.end(), chunk_results.begin(), chunk_results.end());
+    }
+    return results;
+}
+
+std::uint64_t compute_integer_single_reference(std::uint32_t rounds,
+                                               std::uint32_t inner) {
+    std::vector<std::uint64_t> seeds(rounds, 0ULL);
+    for (std::uint32_t round = 0U; round < rounds; ++round) {
+        seeds[round] = 0x10203040ULL + round;
+    }
+    const auto round_results = compute_integer_reference_interleaved(seeds, inner);
+    std::uint64_t acc = 0ULL;
+    for (const std::uint64_t result : round_results) {
+        acc ^= result;
+    }
+    return acc;
+}
+
+template <typename T, std::size_t N>
+double compute_geo_series_reference(const std::array<T, N>& init,
+                                    const std::array<T, N>& add,
+                                    T mul,
+                                    std::uint32_t rounds,
+                                    std::uint32_t inner,
+                                    std::uint32_t first_round_index = 0U) {
+    double sum = 0.0;
+    for (std::uint32_t r = 0U; r < rounds; ++r) {
+        const T offset = static_cast<T>(first_round_index + r) * static_cast<T>(0.01);
+        for (std::size_t k = 0U; k < N; ++k) {
+            const double x0 = static_cast<double>(init[k] + (k == 0U ? offset : static_cast<T>(0)));
+            sum += geo_series_sum(x0, static_cast<double>(mul), static_cast<double>(add[k]), inner);
+        }
+    }
+    return sum;
+}
+
+template <typename State, typename RoundFn, typename FinishFn>
+SliceExecution run_single_core_rounds(PreparedWorkload& base,
+                                      const std::vector<std::int32_t>& target_cores,
+                                      const std::atomic<bool>& cancel,
+                                      RoundFn&& round_fn,
+                                      FinishFn&& finish_fn) {
+    auto& p = static_cast<State&>(base);
+    SliceExecution ex{};
+    const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
+    for (std::uint32_t r = 0U; r < p.rounds; ++r) {
+        if (cancel.load(std::memory_order_relaxed)) {
+            ex.error_reason = "Cancelled";
+            return ex;
+        }
+        if constexpr (std::is_same_v<std::invoke_result_t<RoundFn, State&, std::uint32_t>, bool>) {
+            if (!round_fn(p, r)) {
+                finish_fn(p, ex);
+                return ex;
+            }
+        } else {
+            round_fn(p, r);
+        }
+    }
+    const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
+    record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
+    finish_fn(p, ex);
+    return ex;
+}
+
+struct ScalarFpParams {
+    const char* test_id{};
+    const char* display_name{};
+    const char* dataset_digest{};
+    const char* precision{};
+    std::string backend{};
+    std::uint64_t ops_per_iteration{0ULL};
+    double tolerance_per_round{0.0};
+    const char* pass_detail{};
+    const char* fail_detail{};
+};
+
+template <typename T, std::size_t N, typename Kernel>
+CpuWorkloadOps make_scalar_fp_workload(const ScalarFpParams& params,
+                                       const std::array<T, N>& init,
+                                       const std::array<T, N>& add,
+                                       T mul,
+                                       Kernel kernel,
+                                       std::uint32_t warmups,
+                                       std::uint32_t samples,
+                                       std::uint32_t scale) {
+    constexpr std::uint32_t kRounds = 4U;
+    const std::uint32_t inner = 250000U * scale;
+    const std::uint64_t flops = static_cast<std::uint64_t>(kRounds) * inner * params.ops_per_iteration;
+
+    CpuWorkloadOps w{};
+    w.spec = WorkloadSpec{
+        params.test_id,
+        params.display_name,
+        "1.1",
+        params.dataset_digest,
+        params.precision,
+        params.backend,
+        "single_core",
+        "GFLOP/s",
+        "flops",
+        1U,
+        warmups,
+        samples,
+        kCpuSingleOverheadBytes,
+        flops,
+        "",
+    };
+    w.prepare = [inner, init, add, mul, params](std::string&) -> std::unique_ptr<PreparedWorkload> {
+        auto p = std::make_unique<FpPrepared>();
+        p->rounds = kRounds;
+        p->inner_iters = inner;
+        p->tolerance = params.tolerance_per_round * static_cast<double>(kRounds);
+        p->expected_sum = compute_geo_series_reference(init, add, mul, kRounds, inner);
+        return p;
+    };
+    w.setup_workers = setup_single_core_workers;
+    w.run_slice = [kernel, ops_per_iteration = params.ops_per_iteration](
+                      PreparedWorkload& base,
+                      const std::vector<std::int32_t>& target_cores,
+                      const PinFn&,
+                      const std::atomic<bool>& cancel) -> SliceExecution {
+        double sum = 0.0;
+        return run_single_core_rounds<FpPrepared>(
+            base,
+            target_cores,
+            cancel,
+            [kernel, &sum](FpPrepared& p, std::uint32_t round) {
+                sum += kernel(p.inner_iters, static_cast<T>(round) * static_cast<T>(0.01));
+            },
+            [&sum, ops_per_iteration](FpPrepared& p, SliceExecution& ex) {
+                ex.ok = true;
+                ex.work_completed =
+                    static_cast<std::uint64_t>(p.rounds) * p.inner_iters * ops_per_iteration;
+                ex.actual_digest = format_fp_digest(sum);
+            });
+    };
+    w.validate = [params](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
+        const auto& p = static_cast<const FpPrepared&>(base);
+        return validate_fp_tolerance(
+            p.expected_sum, p.tolerance, ex.actual_digest, params.pass_detail, params.fail_detail);
+    };
+    return w;
+}
+
+class SharedZstdPayload {
+public:
+    using PayloadPtr = std::shared_ptr<const std::vector<std::uint8_t>>;
+
+    std::pair<PayloadPtr, std::string> materialize() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_) {
+            auto payload = std::make_shared<std::vector<std::uint8_t>>(
+                build_deterministic_compressible_payload(kZstdPayloadBytes));
+            digest_ = sha256_hex(payload->data(), payload->size());
+            payload_ = std::move(payload);
+            initialized_ = true;
+        }
+        return {payload_, digest_};
+    }
+
+    static constexpr std::size_t kZstdPayloadBytes = 512U * 1024U;
+
+private:
+    std::mutex mutex_{};
+    PayloadPtr payload_{};
+    std::string digest_{};
+    bool initialized_{false};
+};
+
+std::unique_ptr<ZstdPrepared> make_zstd_prepared(
+    std::uint32_t rounds,
+    bool with_reference_compressed,
+    const std::shared_ptr<SharedZstdPayload>& shared_payload,
+    std::string& err) {
+    auto p = std::make_unique<ZstdPrepared>();
+    p->rounds = rounds;
+    auto materialized = shared_payload->materialize();
+    p->raw_payload = std::move(materialized.first);
+    p->expected_sha256 = std::move(materialized.second);
+    const std::size_t payload_bytes = p->raw_payload->size();
+    p->cctx = ZSTD_createCCtx();
+    p->dctx = ZSTD_createDCtx();
+    if (p->cctx == nullptr || p->dctx == nullptr) {
+        err = "Failed to allocate ZSTD context";
+        return nullptr;
+    }
+    if (with_reference_compressed) {
+        p->ref_compressed.resize(ZSTD_compressBound(payload_bytes));
+        const std::size_t csz = ZSTD_compressCCtx(p->cctx,
+                                                  p->ref_compressed.data(),
+                                                  p->ref_compressed.size(),
+                                                  p->raw_payload->data(),
+                                                  p->raw_payload->size(),
+                                                  3);
+        if (ZSTD_isError(csz)) {
+            err = ZSTD_getErrorName(csz);
+            return nullptr;
+        }
+        p->ref_compressed.resize(csz);
+        p->scratch_out.resize(payload_bytes);
+    } else {
+        p->scratch_out.resize(ZSTD_compressBound(payload_bytes));
+        p->verify_buf.resize(payload_bytes);
+    }
+    return p;
+}
+
+template <bool Compress>
+CpuWorkloadOps make_zstd_single_workload(const std::shared_ptr<SharedZstdPayload>& shared_payload,
+                                         std::uint32_t warmups,
+                                         std::uint32_t samples,
+                                         std::uint32_t scale) {
+    constexpr std::size_t kPayloadBytes = SharedZstdPayload::kZstdPayloadBytes;
+    const std::uint32_t rounds = (Compress ? 2U : 6U) * scale;
+    const std::size_t comp_bound = ZSTD_compressBound(kPayloadBytes);
+    constexpr std::size_t kZstdL3CtxEstimateBytes = 2ULL * 1024ULL * 1024ULL;
+    const std::uint64_t req_bytes = static_cast<std::uint64_t>(
+        kPayloadBytes * 2U + comp_bound + kZstdL3CtxEstimateBytes + kCpuSingleOverheadBytes);
+
+    CpuWorkloadOps w{};
+    w.spec = WorkloadSpec{
+        Compress ? "cpu.zstd.compress.single" : "cpu.zstd.decompress.single",
+        Compress ? "Zstd Compress L3 (1T)" : "Zstd Decompress (1T)",
+        "1.0",
+        "zstd-512k-l3-v1",
+        "bytes",
+        "libzstd",
+        "single_core",
+        "MiB/s",
+        "bytes",
+        1U,
+        warmups,
+        samples,
+        req_bytes,
+        static_cast<std::uint64_t>(kPayloadBytes) * rounds,
+        "",
+    };
+    w.prepare = [rounds, shared_payload](std::string& err) -> std::unique_ptr<PreparedWorkload> {
+        return make_zstd_prepared(rounds, !Compress, shared_payload, err);
+    };
+    w.setup_workers = setup_single_core_workers;
+    w.run_slice = [](PreparedWorkload& base,
+                     const std::vector<std::int32_t>& target_cores,
+                     const PinFn&,
+                     const std::atomic<bool>& cancel) -> SliceExecution {
+        std::size_t last_size = 0U;
+        std::string zstd_error;
+        return run_single_core_rounds<ZstdPrepared>(
+            base,
+            target_cores,
+            cancel,
+            [&last_size, &zstd_error](ZstdPrepared& p, std::uint32_t) {
+                if constexpr (Compress) {
+                    const std::size_t csz = ZSTD_compressCCtx(p.cctx,
+                                                              p.scratch_out.data(),
+                                                              p.scratch_out.size(),
+                                                              p.raw_payload->data(),
+                                                              p.raw_payload->size(),
+                                                              3);
+                    if (ZSTD_isError(csz)) {
+                        zstd_error = ZSTD_getErrorName(csz);
+                        return false;
+                    }
+                    last_size = csz;
+                } else {
+                    const std::size_t dsz = ZSTD_decompressDCtx(p.dctx,
+                                                                p.scratch_out.data(),
+                                                                p.scratch_out.size(),
+                                                                p.ref_compressed.data(),
+                                                                p.ref_compressed.size());
+                    if (ZSTD_isError(dsz) || dsz != p.raw_payload->size()) {
+                        zstd_error = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz)
+                                                       : "Unexpected decompressed size";
+                        return false;
+                    }
+                    last_size = dsz;
+                }
+                return true;
+            },
+            [&last_size, &zstd_error](ZstdPrepared& p, SliceExecution& ex) {
+                if (!zstd_error.empty()) {
+                    ex.error_reason = zstd_error;
+                    return;
+                }
+                if constexpr (Compress) {
+                    p.last_compressed_size = last_size;
+                    ex.actual_digest = "compressed_bytes:" + std::to_string(last_size);
+                } else {
+                    p.last_decompressed_size = last_size;
+                    ex.actual_digest = "decompressed_bytes:" + std::to_string(last_size);
+                }
+                ex.ok = true;
+                ex.work_completed = static_cast<std::uint64_t>(p.raw_payload->size()) * p.rounds;
+            });
+    };
+    w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
+        const auto& p = static_cast<const ZstdPrepared&>(base);
+        if constexpr (Compress) {
+            const std::string expected_tag =
+                "compressed_bytes:" + std::to_string(p.last_compressed_size);
+            if (ex.actual_digest != expected_tag || p.last_compressed_size == 0U) {
+                return validate_digest_match(
+                    p.expected_sha256, ex.actual_digest, "Zstd lossless round-trip SHA-256");
+            }
+            const std::size_t dsz = ZSTD_decompressDCtx(p.dctx,
+                                                        p.verify_buf.data(),
+                                                        p.verify_buf.size(),
+                                                        p.scratch_out.data(),
+                                                        p.last_compressed_size);
+            if (ZSTD_isError(dsz) || dsz != p.raw_payload->size() ||
+                std::memcmp(p.verify_buf.data(), p.raw_payload->data(), p.raw_payload->size()) != 0) {
+                return validate_digest_match(
+                    p.expected_sha256, "roundtrip_mismatch", "Zstd lossless round-trip mismatch");
+            }
+            return validate_digest_match(
+                p.expected_sha256, p.expected_sha256, "Zstd lossless round-trip SHA-256");
+        } else {
+            const std::string expected_tag =
+                "decompressed_bytes:" + std::to_string(p.raw_payload->size());
+            if (ex.actual_digest != expected_tag || p.last_decompressed_size != p.raw_payload->size()) {
+                return validate_digest_match(
+                    p.expected_sha256, ex.actual_digest, "Zstd decompress lossless SHA-256");
+            }
+            if (std::memcmp(p.scratch_out.data(), p.raw_payload->data(), p.raw_payload->size()) != 0) {
+                return validate_digest_match(
+                    p.expected_sha256, "byte_mismatch", "Zstd decompressed bytes differ from source");
+            }
+            return validate_digest_match(
+                p.expected_sha256, p.expected_sha256, "Zstd decompress lossless SHA-256");
+        }
+    };
+    return w;
+}
+
 }  // namespace
 
 std::string compiled_zstd_version() {
@@ -656,39 +1099,20 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
     const std::size_t max_cores = permitted_cores.empty() ? 1U : permitted_cores.size();
     std::vector<CpuWorkloadOps> suite;
 
-    // 1. Integer ALU (Single-Core)
     {
         constexpr std::uint32_t kRounds = 4U;
         const std::uint32_t inner = 250000U * scale;
         const std::uint64_t ops = static_cast<std::uint64_t>(kRounds) * inner * kIntegerOpsPerIteration;
-
         CpuWorkloadOps w{};
         w.spec = WorkloadSpec{
-            "cpu.int.single",
-            "Integer ALU (1T)",
-            "1.1",
-            "seed:0x10203040",
-            "int64",
-            "scalar",
-            "single_core",
-            "GOPS",
-            "iops",
-            1U,
-            warmups,
-            samples,
-            kCpuSingleOverheadBytes,
-            ops,
-            "",
+            "cpu.int.single", "Integer ALU (1T)", "1.1", "seed:0x10203040", "int64", "scalar",
+            "single_core", "GOPS", "iops", 1U, warmups, samples, kCpuSingleOverheadBytes, ops, "",
         };
         w.prepare = [inner](std::string&) -> std::unique_ptr<PreparedWorkload> {
             auto p = std::make_unique<IntegerPrepared>();
             p->rounds = kRounds;
             p->inner_iters = inner;
-            std::uint64_t acc = 0ULL;
-            for (std::uint32_t r = 0; r < kRounds; ++r) {
-                acc ^= kernel_integer_alu(0x10203040ULL + r, inner);
-            }
-            p->expected_xor = acc;
+            p->expected_xor = compute_integer_single_reference(kRounds, inner);
             return p;
         };
         w.setup_workers = setup_single_core_workers;
@@ -696,270 +1120,81 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
                          const std::vector<std::int32_t>& target_cores,
                          const PinFn&,
                          const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<IntegerPrepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
             std::uint64_t acc = 0ULL;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                acc ^= kernel_integer_alu(0x10203040ULL + r, p.inner_iters);
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.rounds) * p.inner_iters * kIntegerOpsPerIteration;
-            ex.actual_digest = format_u64_hex_lower(acc);
-            return ex;
+            return run_single_core_rounds<IntegerPrepared>(
+                base,
+                target_cores,
+                cancel,
+                [&acc](IntegerPrepared& p, std::uint32_t round) {
+                    acc ^= kernel_integer_alu(0x10203040ULL + round, p.inner_iters);
+                },
+                [&acc](IntegerPrepared& p, SliceExecution& ex) {
+                    ex.ok = true;
+                    ex.work_completed =
+                        static_cast<std::uint64_t>(p.rounds) * p.inner_iters * kIntegerOpsPerIteration;
+                    ex.actual_digest = format_u64_hex_lower(acc);
+                });
         };
         w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
             const auto& p = static_cast<const IntegerPrepared&>(base);
-            return validate_digest_match(format_u64_hex_lower(p.expected_xor), ex.actual_digest, "64-bit integer checksum");
+            return validate_digest_match(
+                format_u64_hex_lower(p.expected_xor), ex.actual_digest, "64-bit integer checksum");
         };
         suite.push_back(std::move(w));
     }
 
-    // 2. Scalar FP32 (Single-Core)
-    {
-        constexpr std::uint32_t kRounds = 4U;
-        const std::uint32_t inner = 250000U * scale;
-        const std::uint64_t flops = static_cast<std::uint64_t>(kRounds) * inner * 16ULL;
+    suite.push_back(make_scalar_fp_workload(
+        ScalarFpParams{
+            "cpu.fp32.single", "Scalar FP32 FMA (1T)", "fp32-fma-v2", "fp32", "scalar",
+            16ULL, 0.05, "FP32 within tolerance", "FP32 validation mismatch",
+        },
+        kFp32Init,
+        kFp32Add,
+        kFp32Mul,
+        [](std::uint32_t iterations, float seed_offset) {
+            return kernel_fp32_scalar(iterations, seed_offset);
+        },
+        warmups,
+        samples,
+        scale));
+    suite.push_back(make_scalar_fp_workload(
+        ScalarFpParams{
+            "cpu.fp64.single", "Scalar FP64 FMA (1T)", "fp64-fma-v2", "fp64", "scalar",
+            16ULL, 1e-7, "FP64 within tolerance", "FP64 validation mismatch",
+        },
+        kFp64Init,
+        kFp64Add,
+        kFp64Mul,
+        [](std::uint32_t iterations, double seed_offset) {
+            return kernel_fp64_scalar(iterations, seed_offset);
+        },
+        warmups,
+        samples,
+        scale));
+    suite.push_back(make_scalar_fp_workload(
+        ScalarFpParams{
+            "cpu.neon.single", "NEON SIMD FP32 (1T)", "neon-fp32-v2", "fp32", neon_backend_id(),
+            32ULL, 0.1, "NEON FP32 within tolerance", "NEON FP32 validation mismatch",
+        },
+        kNeonInit,
+        kNeonAdd,
+        kFp32Mul,
+        [](std::uint32_t iterations, float seed_offset) {
+            return kernel_neon_fp32(iterations, seed_offset);
+        },
+        warmups,
+        samples,
+        scale));
 
-        CpuWorkloadOps w{};
-        w.spec = WorkloadSpec{
-            "cpu.fp32.single",
-            "Scalar FP32 FMA (1T)",
-            "1.1",
-            "fp32-fma-v2",
-            "fp32",
-            "scalar",
-            "single_core",
-            "GFLOP/s",
-            "flops",
-            1U,
-            warmups,
-            samples,
-            kCpuSingleOverheadBytes,
-            flops,
-            "",
-        };
-        w.prepare = [inner](std::string&) -> std::unique_ptr<PreparedWorkload> {
-            auto p = std::make_unique<FpPrepared>();
-            p->rounds = kRounds;
-            p->inner_iters = inner;
-            p->tolerance = 0.05 * static_cast<double>(kRounds);
-            double sum = 0.0;
-            for (std::uint32_t r = 0; r < kRounds; ++r) {
-                const float offset = static_cast<float>(r) * 0.01f;
-                for (std::size_t k = 0; k < 8U; ++k) {
-                    const double x0 = static_cast<double>(kFp32Init[k] + (k == 0U ? offset : 0.0f));
-                    sum += geo_series_sum(x0, static_cast<double>(kFp32Mul), static_cast<double>(kFp32Add[k]), inner);
-                }
-            }
-            p->expected_sum = sum;
-            return p;
-        };
-        w.setup_workers = setup_single_core_workers;
-        w.run_slice = [](PreparedWorkload& base,
-                         const std::vector<std::int32_t>& target_cores,
-                         const PinFn&,
-                         const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<FpPrepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            double sum = 0.0;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                sum += kernel_fp32_scalar(p.inner_iters, static_cast<float>(r) * 0.01f);
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.rounds) * p.inner_iters * 16ULL;
-            ex.actual_digest = format_fp_digest(sum);
-            return ex;
-        };
-        w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
-            const auto& p = static_cast<const FpPrepared&>(base);
-            return validate_fp_tolerance(
-                p.expected_sum, p.tolerance, ex.actual_digest,
-                "FP32 within tolerance", "FP32 validation mismatch");
-        };
-        suite.push_back(std::move(w));
-    }
-
-    // 3. Scalar FP64 (Single-Core)
-    {
-        constexpr std::uint32_t kRounds = 4U;
-        const std::uint32_t inner = 250000U * scale;
-        const std::uint64_t flops = static_cast<std::uint64_t>(kRounds) * inner * 16ULL;
-
-        CpuWorkloadOps w{};
-        w.spec = WorkloadSpec{
-            "cpu.fp64.single",
-            "Scalar FP64 FMA (1T)",
-            "1.1",
-            "fp64-fma-v2",
-            "fp64",
-            "scalar",
-            "single_core",
-            "GFLOP/s",
-            "flops",
-            1U,
-            warmups,
-            samples,
-            kCpuSingleOverheadBytes,
-            flops,
-            "",
-        };
-        w.prepare = [inner](std::string&) -> std::unique_ptr<PreparedWorkload> {
-            auto p = std::make_unique<FpPrepared>();
-            p->rounds = kRounds;
-            p->inner_iters = inner;
-            p->tolerance = 1e-7 * static_cast<double>(kRounds);
-            double sum = 0.0;
-            for (std::uint32_t r = 0; r < kRounds; ++r) {
-                const double offset = static_cast<double>(r) * 0.01;
-                for (std::size_t k = 0; k < 8U; ++k) {
-                    const double x0 = kFp64Init[k] + (k == 0U ? offset : 0.0);
-                    sum += geo_series_sum(x0, kFp64Mul, kFp64Add[k], inner);
-                }
-            }
-            p->expected_sum = sum;
-            return p;
-        };
-        w.setup_workers = setup_single_core_workers;
-        w.run_slice = [](PreparedWorkload& base,
-                         const std::vector<std::int32_t>& target_cores,
-                         const PinFn&,
-                         const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<FpPrepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            double sum = 0.0;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                sum += kernel_fp64_scalar(p.inner_iters, static_cast<double>(r) * 0.01);
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.rounds) * p.inner_iters * 16ULL;
-            ex.actual_digest = format_fp_digest(sum);
-            return ex;
-        };
-        w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
-            const auto& p = static_cast<const FpPrepared&>(base);
-            return validate_fp_tolerance(
-                p.expected_sum, p.tolerance, ex.actual_digest,
-                "FP64 within tolerance", "FP64 validation mismatch");
-        };
-        suite.push_back(std::move(w));
-    }
-
-    // 4. NEON SIMD FP32 (Single-Core)
-    {
-        constexpr std::uint32_t kRounds = 4U;
-        const std::uint32_t inner = 250000U * scale;
-        const std::uint64_t flops = static_cast<std::uint64_t>(kRounds) * inner * 32ULL;
-
-        CpuWorkloadOps w{};
-        w.spec = WorkloadSpec{
-            "cpu.neon.single",
-            "NEON SIMD FP32 (1T)",
-            "1.1",
-            "neon-fp32-v2",
-            "fp32",
-            neon_backend_id(),
-            "single_core",
-            "GFLOP/s",
-            "flops",
-            1U,
-            warmups,
-            samples,
-            kCpuSingleOverheadBytes,
-            flops,
-            "",
-        };
-        w.prepare = [inner](std::string&) -> std::unique_ptr<PreparedWorkload> {
-            auto p = std::make_unique<FpPrepared>();
-            p->rounds = kRounds;
-            p->inner_iters = inner;
-            p->tolerance = 0.1 * static_cast<double>(kRounds);
-            double sum = 0.0;
-            for (std::uint32_t r = 0; r < kRounds; ++r) {
-                const float offset = static_cast<float>(r) * 0.01f;
-                for (std::size_t k = 0; k < 16U; ++k) {
-                    const double x0 = static_cast<double>(kNeonInit[k] + (k == 0U ? offset : 0.0f));
-                    sum += geo_series_sum(x0, static_cast<double>(kFp32Mul), static_cast<double>(kNeonAdd[k]), inner);
-                }
-            }
-            p->expected_sum = sum;
-            return p;
-        };
-        w.setup_workers = setup_single_core_workers;
-        w.run_slice = [](PreparedWorkload& base,
-                         const std::vector<std::int32_t>& target_cores,
-                         const PinFn&,
-                         const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<FpPrepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            double sum = 0.0;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                sum += kernel_neon_fp32(p.inner_iters, static_cast<float>(r) * 0.01f);
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.rounds) * p.inner_iters * 32ULL;
-            ex.actual_digest = format_fp_digest(sum);
-            return ex;
-        };
-        w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
-            const auto& p = static_cast<const FpPrepared&>(base);
-            return validate_fp_tolerance(
-                p.expected_sum, p.tolerance, ex.actual_digest,
-                "NEON FP32 within tolerance", "NEON FP32 validation mismatch");
-        };
-        suite.push_back(std::move(w));
-    }
-
-    // 5. SHA-256 (Single-Core)
     {
         constexpr std::size_t kPayloadBytes = 256U * 1024U;
         const std::uint32_t rounds = 4U * scale;
         const std::uint64_t total_bytes = static_cast<std::uint64_t>(kPayloadBytes) * rounds;
-
         CpuWorkloadOps w{};
         w.spec = WorkloadSpec{
-            "cpu.sha256.single",
-            "SHA-256 Hash (1T)",
-            "1.0",
-            "sha256-256k-v1",
-            "bytes",
-            "scalar_fips180_4",
-            "single_core",
-            "MiB/s",
-            "bytes",
-            1U,
-            warmups,
-            samples,
-            kPayloadBytes + 4096ULL,
-            total_bytes,
-            "",
+            "cpu.sha256.single", "SHA-256 Hash (1T)", "1.0", "sha256-256k-v1", "bytes",
+            "scalar_fips180_4", "single_core", "MiB/s", "bytes", 1U, warmups, samples,
+            kPayloadBytes + 4096ULL, total_bytes, "",
         };
         w.prepare = [rounds](std::string&) -> std::unique_ptr<PreparedWorkload> {
             auto p = std::make_unique<Sha256Prepared>();
@@ -973,250 +1208,39 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
                          const std::vector<std::int32_t>& target_cores,
                          const PinFn&,
                          const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<Sha256Prepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
             std::string last;
             bool all_same = true;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                // The compiler must reload the input for each credited hash.
-                asm volatile("" : : "r"(p.payload.data()) : "memory");
-                const std::string d = sha256_hex(p.payload.data(), p.payload.size());
-                if (r == 0) {
-                    last = d;
-                } else if (d != last) {
-                    all_same = false;
-                }
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            ex.ok = all_same;
-            ex.work_completed = static_cast<std::uint64_t>(p.payload.size()) * p.rounds;
-            ex.actual_digest = all_same ? last : "round_mismatch";
-            return ex;
+            return run_single_core_rounds<Sha256Prepared>(
+                base,
+                target_cores,
+                cancel,
+                [&last, &all_same](Sha256Prepared& p, std::uint32_t round) {
+                    asm volatile("" : : "r"(p.payload.data()) : "memory");
+                    const std::string d = sha256_hex(p.payload.data(), p.payload.size());
+                    if (round == 0U) {
+                        last = d;
+                    } else if (d != last) {
+                        all_same = false;
+                    }
+                },
+                [&last, &all_same](Sha256Prepared& p, SliceExecution& ex) {
+                    ex.ok = all_same;
+                    ex.work_completed = static_cast<std::uint64_t>(p.payload.size()) * p.rounds;
+                    ex.actual_digest = all_same ? last : "round_mismatch";
+                });
         };
         w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
             const auto& p = static_cast<const Sha256Prepared&>(base);
-            return validate_digest_match(p.expected_digest, ex.actual_digest, "SHA-256 reference digest");
-        };
-        suite.push_back(std::move(w));
-    }
-
-    // 6. Zstd Compress (Single-Core)
-    {
-        constexpr std::size_t kPayloadBytes = 512U * 1024U;
-        const std::uint32_t rounds = 2U * scale;
-        const std::size_t comp_bound = ZSTD_compressBound(kPayloadBytes);
-        constexpr std::size_t kZstdL3CtxEstimateBytes = 2ULL * 1024ULL * 1024ULL;
-        const std::uint64_t req_bytes = static_cast<std::uint64_t>(
-            kPayloadBytes * 2U + comp_bound + kZstdL3CtxEstimateBytes + kCpuSingleOverheadBytes);
-
-        CpuWorkloadOps w{};
-        w.spec = WorkloadSpec{
-            "cpu.zstd.compress.single",
-            "Zstd Compress L3 (1T)",
-            "1.0",
-            "zstd-512k-l3-v1",
-            "bytes",
-            "libzstd",
-            "single_core",
-            "MiB/s",
-            "bytes",
-            1U,
-            warmups,
-            samples,
-            req_bytes,
-            static_cast<std::uint64_t>(kPayloadBytes) * rounds,
-            "",
-        };
-        w.prepare = [rounds](std::string& err) -> std::unique_ptr<PreparedWorkload> {
-            auto p = std::make_unique<ZstdPrepared>();
-            p->rounds = rounds;
-            p->raw_payload = build_deterministic_compressible_payload(kPayloadBytes);
-            p->expected_sha256 = sha256_hex(p->raw_payload.data(), p->raw_payload.size());
-            p->cctx = ZSTD_createCCtx();
-            p->dctx = ZSTD_createDCtx();
-            if (p->cctx == nullptr || p->dctx == nullptr) {
-                err = "Failed to allocate ZSTD context";
-                return nullptr;
-            }
-            p->scratch_out.resize(ZSTD_compressBound(kPayloadBytes));
-            p->verify_buf.resize(kPayloadBytes);
-            return p;
-        };
-        w.setup_workers = setup_single_core_workers;
-        w.run_slice = [](PreparedWorkload& base,
-                         const std::vector<std::int32_t>& target_cores,
-                         const PinFn&,
-                         const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<ZstdPrepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            std::size_t last_csize = 0;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                const std::size_t csz = ZSTD_compressCCtx(p.cctx,
-                                                          p.scratch_out.data(),
-                                                          p.scratch_out.size(),
-                                                          p.raw_payload.data(),
-                                                          p.raw_payload.size(),
-                                                          3);
-                if (ZSTD_isError(csz)) {
-                    ex.error_reason = ZSTD_getErrorName(csz);
-                    return ex;
-                }
-                last_csize = csz;
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            p.last_compressed_size = last_csize;
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.raw_payload.size()) * p.rounds;
-            ex.actual_digest = "compressed_bytes:" + std::to_string(last_csize);
-            return ex;
-        };
-        w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
-            const auto& p = static_cast<const ZstdPrepared&>(base);
-            const std::string expected_tag =
-                "compressed_bytes:" + std::to_string(p.last_compressed_size);
-            if (ex.actual_digest != expected_tag || p.last_compressed_size == 0U) {
-                return validate_digest_match(
-                    p.expected_sha256, ex.actual_digest, "Zstd lossless round-trip SHA-256");
-            }
-            // Lossless round-trip validation runs strictly outside the timed slice.
-            auto& mut_p = const_cast<ZstdPrepared&>(p);
-            const std::size_t dsz = ZSTD_decompressDCtx(mut_p.dctx,
-                                                        mut_p.verify_buf.data(),
-                                                        mut_p.verify_buf.size(),
-                                                        p.scratch_out.data(),
-                                                        p.last_compressed_size);
-            if (ZSTD_isError(dsz) || dsz != p.raw_payload.size() ||
-                std::memcmp(p.verify_buf.data(), p.raw_payload.data(), p.raw_payload.size()) != 0) {
-                return validate_digest_match(
-                    p.expected_sha256, "roundtrip_mismatch", "Zstd lossless round-trip mismatch");
-            }
-            const std::string actual_sha =
-                sha256_hex(p.verify_buf.data(), p.verify_buf.size());
             return validate_digest_match(
-                p.expected_sha256, actual_sha, "Zstd lossless round-trip SHA-256");
+                p.expected_digest, ex.actual_digest, "SHA-256 reference digest");
         };
         suite.push_back(std::move(w));
     }
 
-    // 7. Zstd Decompress (Single-Core)
-    {
-        constexpr std::size_t kPayloadBytes = 512U * 1024U;
-        const std::uint32_t rounds = 6U * scale;
-        const std::size_t comp_bound = ZSTD_compressBound(kPayloadBytes);
-        constexpr std::size_t kZstdL3CtxEstimateBytes = 2ULL * 1024ULL * 1024ULL;
-        const std::uint64_t req_bytes = static_cast<std::uint64_t>(
-            kPayloadBytes * 2U + comp_bound + kZstdL3CtxEstimateBytes + kCpuSingleOverheadBytes);
+    const auto zstd_payload = std::make_shared<SharedZstdPayload>();
+    suite.push_back(make_zstd_single_workload<true>(zstd_payload, warmups, samples, scale));
+    suite.push_back(make_zstd_single_workload<false>(zstd_payload, warmups, samples, scale));
 
-        CpuWorkloadOps w{};
-        w.spec = WorkloadSpec{
-            "cpu.zstd.decompress.single",
-            "Zstd Decompress (1T)",
-            "1.0",
-            "zstd-512k-l3-v1",
-            "bytes",
-            "libzstd",
-            "single_core",
-            "MiB/s",
-            "bytes",
-            1U,
-            warmups,
-            samples,
-            req_bytes,
-            static_cast<std::uint64_t>(kPayloadBytes) * rounds,
-            "",
-        };
-        w.prepare = [rounds](std::string& err) -> std::unique_ptr<PreparedWorkload> {
-            auto p = std::make_unique<ZstdPrepared>();
-            p->rounds = rounds;
-            p->raw_payload = build_deterministic_compressible_payload(kPayloadBytes);
-            p->expected_sha256 = sha256_hex(p->raw_payload.data(), p->raw_payload.size());
-            p->cctx = ZSTD_createCCtx();
-            p->dctx = ZSTD_createDCtx();
-            if (p->cctx == nullptr || p->dctx == nullptr) {
-                err = "Failed to allocate ZSTD context";
-                return nullptr;
-            }
-            p->ref_compressed.resize(ZSTD_compressBound(kPayloadBytes));
-            const std::size_t csz = ZSTD_compressCCtx(p->cctx,
-                                                      p->ref_compressed.data(),
-                                                      p->ref_compressed.size(),
-                                                      p->raw_payload.data(),
-                                                      p->raw_payload.size(),
-                                                      3);
-            if (ZSTD_isError(csz)) {
-                err = ZSTD_getErrorName(csz);
-                return nullptr;
-            }
-            p->ref_compressed.resize(csz);
-            p->scratch_out.resize(kPayloadBytes);
-            return p;
-        };
-        w.setup_workers = setup_single_core_workers;
-        w.run_slice = [](PreparedWorkload& base,
-                         const std::vector<std::int32_t>& target_cores,
-                         const PinFn&,
-                         const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<ZstdPrepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            std::size_t last_dsize = 0;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                const std::size_t dsz = ZSTD_decompressDCtx(p.dctx,
-                                                            p.scratch_out.data(),
-                                                            p.scratch_out.size(),
-                                                            p.ref_compressed.data(),
-                                                            p.ref_compressed.size());
-                if (ZSTD_isError(dsz) || dsz != p.raw_payload.size()) {
-                    ex.error_reason = ZSTD_isError(dsz) ? ZSTD_getErrorName(dsz) : "Unexpected decompressed size";
-                    return ex;
-                }
-                last_dsize = dsz;
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            p.last_decompressed_size = last_dsize;
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.raw_payload.size()) * p.rounds;
-            ex.actual_digest = "decompressed_bytes:" + std::to_string(last_dsize);
-            return ex;
-        };
-        w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
-            const auto& p = static_cast<const ZstdPrepared&>(base);
-            const std::string expected_tag =
-                "decompressed_bytes:" + std::to_string(p.raw_payload.size());
-            if (ex.actual_digest != expected_tag || p.last_decompressed_size != p.raw_payload.size()) {
-                return validate_digest_match(
-                    p.expected_sha256, ex.actual_digest, "Zstd decompress lossless SHA-256");
-            }
-            if (std::memcmp(p.scratch_out.data(), p.raw_payload.data(), p.raw_payload.size()) != 0) {
-                return validate_digest_match(
-                    p.expected_sha256, "byte_mismatch", "Zstd decompressed bytes differ from source");
-            }
-            const std::string actual_sha =
-                sha256_hex(p.scratch_out.data(), p.scratch_out.size());
-            return validate_digest_match(
-                p.expected_sha256, actual_sha, "Zstd decompress lossless SHA-256");
-        };
-        suite.push_back(std::move(w));
-    }
-
-    // 8. Blocked FP32 Matmul (Single-Core)
     {
         constexpr std::size_t kN = 96U;
         const std::uint32_t rounds = 4U * scale;
@@ -1224,24 +1248,11 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
         const std::uint64_t total_flops = flops_per_mul * rounds;
         const std::uint64_t req_bytes = static_cast<std::uint64_t>(
             kN * kN * sizeof(float) * 4U + kCpuSingleOverheadBytes);
-
         CpuWorkloadOps w{};
         w.spec = WorkloadSpec{
-            "cpu.matmul.single",
-            "Blocked Matmul FP32 (1T)",
-            "1.1",
-            "matmul-96x96-v1",
-            "fp32",
-            "blocked_fp32",
-            "single_core",
-            "GFLOP/s",
-            "flops",
-            1U,
-            warmups,
-            samples,
-            req_bytes,
-            total_flops,
-            "",
+            "cpu.matmul.single", "Blocked Matmul FP32 (1T)", "1.1", "matmul-96x96-v1", "fp32",
+            "blocked_fp32", "single_core", "GFLOP/s", "flops", 1U, warmups, samples,
+            req_bytes, total_flops, "",
         };
         w.prepare = [rounds](std::string&) -> std::unique_ptr<PreparedWorkload> {
             auto p = std::make_unique<MatmulPrepared>();
@@ -1251,18 +1262,22 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
             p->b.resize(kN * kN);
             p->c.resize(kN * kN, 0.0f);
             p->c_ref.resize(kN * kN, 0.0f);
-            for (std::size_t i = 0; i < kN * kN; ++i) {
+            for (std::size_t i = 0U; i < kN * kN; ++i) {
                 p->a[i] = static_cast<float>((i % 17U) + 1U) * 0.01f;
                 p->b[i] = static_cast<float>((i % 13U) + 1U) * 0.01f;
             }
-            // Independent unblocked double-precision reference matmul outside timed windows.
+            for (std::size_t k = 0U; k < kN; ++k) {
+                for (std::size_t j = 0U; j < kN; ++j) {
+                    p->c[j * kN + k] = p->b[k * kN + j];
+                }
+            }
             double s = 0.0;
-            for (std::size_t i = 0; i < kN; ++i) {
-                for (std::size_t j = 0; j < kN; ++j) {
+            for (std::size_t i = 0U; i < kN; ++i) {
+                for (std::size_t j = 0U; j < kN; ++j) {
                     double acc = 0.0;
-                    for (std::size_t k = 0; k < kN; ++k) {
+                    for (std::size_t k = 0U; k < kN; ++k) {
                         acc += static_cast<double>(p->a[i * kN + k]) *
-                               static_cast<double>(p->b[k * kN + j]);
+                               static_cast<double>(p->c[j * kN + k]);
                     }
                     p->c_ref[i * kN + j] = static_cast<float>(acc);
                     s += static_cast<double>(p->c_ref[i * kN + j]);
@@ -1276,23 +1291,19 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
                          const std::vector<std::int32_t>& target_cores,
                          const PinFn&,
                          const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<MatmulPrepared&>(base);
-            SliceExecution ex{};
-            const auto before_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            for (std::uint32_t r = 0; r < p.rounds; ++r) {
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-                asm volatile("" : : "r"(p.a.data()), "r"(p.b.data()), "r"(p.c.data()) : "memory");
-                kernel_matmul_fp32(p.a.data(), p.b.data(), p.c.data(), p.n);
-            }
-            const auto after_cpu = p.observe_cpu_fn ? p.observe_cpu_fn() : std::nullopt;
-            record_single_core_observation(ex, target_cores, before_cpu, after_cpu);
-            ex.ok = true;
-            ex.work_completed = 2ULL * p.n * p.n * p.n * p.rounds;
-            ex.actual_digest = "matmul_ready:" + std::to_string(p.n);
-            return ex;
+            return run_single_core_rounds<MatmulPrepared>(
+                base,
+                target_cores,
+                cancel,
+                [](MatmulPrepared& p, std::uint32_t) {
+                    asm volatile("" : : "r"(p.a.data()), "r"(p.b.data()), "r"(p.c.data()) : "memory");
+                    kernel_matmul_fp32(p.a.data(), p.b.data(), p.c.data(), p.n);
+                },
+                [](MatmulPrepared& p, SliceExecution& ex) {
+                    ex.ok = true;
+                    ex.work_completed = 2ULL * p.n * p.n * p.n * p.rounds;
+                    ex.actual_digest = "matmul_ready:" + std::to_string(p.n);
+                });
         };
         w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
             const auto& p = static_cast<const MatmulPrepared&>(base);
@@ -1307,7 +1318,7 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
             }
             double max_err = 0.0;
             double sum = 0.0;
-            for (std::size_t i = 0; i < p.c.size(); ++i) {
+            for (std::size_t i = 0U; i < p.c.size(); ++i) {
                 sum += static_cast<double>(p.c[i]);
                 max_err = std::max(max_err, static_cast<double>(std::abs(p.c[i] - p.c_ref[i])));
             }
@@ -1320,14 +1331,12 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
         suite.push_back(std::move(w));
     }
 
-    // 9. Multi-Core NEON Scaling across permitted cores (fixed_per_worker)
     const auto scaling_counts = build_scaling_thread_counts(max_cores);
     for (std::uint32_t tc : scaling_counts) {
         constexpr std::uint32_t kRounds = 2U;
         const std::uint32_t inner = 200000U * scale;
         const std::uint64_t flops_per_worker = static_cast<std::uint64_t>(kRounds) * inner * 32ULL;
         const std::uint64_t total_flops = flops_per_worker * tc;
-
         CpuWorkloadOps w{};
         w.spec = WorkloadSpec{
             "cpu.neon.mt." + std::to_string(tc) + "t",
@@ -1353,16 +1362,9 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
             p->inner_iters = inner;
             p->expected_worker_sums.resize(tc);
             double tot = 0.0;
-            for (std::uint32_t t = 0; t < tc; ++t) {
-                double ws = 0.0;
-                for (std::uint32_t r = 0; r < kRounds; ++r) {
-                    const float offset = static_cast<float>(t * kRounds + r) * 0.01f;
-                    for (std::size_t k = 0; k < 16U; ++k) {
-                        const double x0 = static_cast<double>(kNeonInit[k] + (k == 0U ? offset : 0.0f));
-                        ws += geo_series_sum(
-                            x0, static_cast<double>(kFp32Mul), static_cast<double>(kNeonAdd[k]), inner);
-                    }
-                }
+            for (std::uint32_t t = 0U; t < tc; ++t) {
+                const double ws = compute_geo_series_reference(
+                    kNeonInit, kNeonAdd, kFp32Mul, kRounds, inner, t * kRounds);
                 p->expected_worker_sums[t] = ws;
                 tot += ws;
             }
@@ -1372,70 +1374,38 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
             }
             return p;
         };
-        w.setup_workers = [](PreparedWorkload& base,
-                             const std::vector<std::int32_t>& target_cores,
-                             const PinFn& pin_fn,
-                             const ObserveCpuFn& observe_cpu_fn,
-                             std::vector<WorkerCoreSample>* setup_observations_out,
-                             std::string& error_out) -> bool {
-            auto& p = static_cast<MultiCorePrepared&>(base);
-            return pin_multicore_workers(
-                p, target_cores, pin_fn, observe_cpu_fn, setup_observations_out, error_out);
-        };
+        w.setup_workers = setup_multicore_worker_pool;
         w.run_slice = [](PreparedWorkload& base,
                          const std::vector<std::int32_t>& target_cores,
                          const PinFn& pin_fn,
                          const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<MultiCorePrepared&>(base);
-            SliceExecution ex{};
-            if (cancel.load(std::memory_order_relaxed)) {
-                ex.error_reason = "Cancelled";
-                return ex;
-            }
-            if (!p.workers_pinned) {
-                std::string pin_err;
-                if (!pin_multicore_workers(p, target_cores, pin_fn, p.observe_cpu_fn, nullptr, pin_err)) {
-                    ex.error_reason = pin_err.empty() ? "Failed to pin persistent workers" : pin_err;
-                    return ex;
-                }
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-            }
-            const bool ran = p.pool.dispatch([&](std::uint32_t index) {
-                WorkerSlot& slot = p.slots[index];
-                const auto before_cpu =
-                    p.observe_cpu_fn ? p.observe_cpu_fn() : slot.pin_before_cpu;
-                double sum = 0.0;
-                for (std::uint32_t round = 0; round < p.rounds; ++round) {
-                    if (cancel.load(std::memory_order_relaxed)) break;
-                    sum += kernel_neon_fp32(p.inner_iters,
-                                            static_cast<float>(index * p.rounds + round) * 0.01f);
-                }
-                const auto after_cpu =
-                    p.observe_cpu_fn ? p.observe_cpu_fn() : slot.pin_after_cpu;
-                slot.fp_result = sum;
-                slot.observation = finalize_worker_sample(index, slot, before_cpu, after_cpu);
-            });
-            if (!ran) {
-                ex.error_reason = "Failed to run benchmark workers";
-                return ex;
-            }
-            if (cancel.load(std::memory_order_relaxed)) {
-                ex.error_reason = "Cancelled";
-                return ex;
-            }
-            double total = 0.0;
-            ex.worker_observations.reserve(p.threads);
-            for (std::uint32_t t = 0U; t < p.threads; ++t) {
-                total += p.slots[t].fp_result;
-                ex.worker_observations.push_back(p.slots[t].observation);
-            }
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.threads) * p.rounds * p.inner_iters * 32ULL;
-            ex.actual_digest = format_fp_digest(total);
-            return ex;
+            return run_multicore_persistent(
+                base,
+                target_cores,
+                pin_fn,
+                cancel,
+                [](MultiCorePrepared& p,
+                   WorkerSlot& slot,
+                   std::uint32_t index,
+                   const std::atomic<bool>& cancel_flag) {
+                    double sum = 0.0;
+                    for (std::uint32_t round = 0U; round < p.rounds; ++round) {
+                        if (cancel_flag.load(std::memory_order_relaxed)) break;
+                        sum += kernel_neon_fp32(p.inner_iters,
+                                                static_cast<float>(index * p.rounds + round) * 0.01f);
+                    }
+                    slot.fp_result = sum;
+                },
+                [](MultiCorePrepared& p, SliceExecution& ex) {
+                    double total = 0.0;
+                    for (std::uint32_t t = 0U; t < p.threads; ++t) {
+                        total += p.slots[t].fp_result;
+                    }
+                    ex.ok = true;
+                    ex.work_completed =
+                        static_cast<std::uint64_t>(p.threads) * p.rounds * p.inner_iters * 32ULL;
+                    ex.actual_digest = format_fp_digest(total);
+                });
         };
         w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
             const auto& p = static_cast<const MultiCorePrepared&>(base);
@@ -1446,43 +1416,36 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
         suite.push_back(std::move(w));
     }
 
-    // 10. Multi-Core Integer at max permitted cores (kept strictly distinct from fixed_per_worker)
     {
         const std::uint32_t tc = static_cast<std::uint32_t>(max_cores);
         constexpr std::uint32_t kRounds = 2U;
         const std::uint32_t inner = 200000U * scale;
         const std::uint64_t ops = static_cast<std::uint64_t>(tc) * kRounds * inner * kIntegerOpsPerIteration;
-
         CpuWorkloadOps w{};
         w.spec = WorkloadSpec{
-            "cpu.int.mt.max",
-            "Integer ALU (" + std::to_string(tc) + "T Max)",
-            "1.1",
-            "int-mt-v1",
-            "int64",
-            "scalar",
-            "max_permitted_cores",
-            "GOPS",
-            "iops",
-            tc,
-            warmups,
-            samples,
-            static_cast<std::uint64_t>(tc) * kCpuWorkerStackOverheadBytes,
-            ops,
-            "",
+            "cpu.int.mt.max", "Integer ALU (" + std::to_string(tc) + "T Max)", "1.1", "int-mt-v1",
+            "int64", "scalar", "max_permitted_cores", "GOPS", "iops", tc, warmups, samples,
+            static_cast<std::uint64_t>(tc) * kCpuWorkerStackOverheadBytes, ops, "",
         };
         w.prepare = [tc, inner](std::string& err) -> std::unique_ptr<PreparedWorkload> {
             auto p = std::make_unique<MultiCorePrepared>(tc);
             p->threads = tc;
             p->rounds = kRounds;
             p->inner_iters = inner;
-            std::uint64_t red = 0ULL;
-            for (std::uint32_t t = 0; t < tc; ++t) {
-                std::uint64_t wacc = 0ULL;
-                for (std::uint32_t r = 0; r < kRounds; ++r) {
-                    wacc ^= kernel_integer_alu(0x55AA0000ULL + t * 100ULL + r, inner);
+            std::vector<std::uint64_t> seeds(tc * kRounds, 0ULL);
+            for (std::uint32_t t = 0U; t < tc; ++t) {
+                for (std::uint32_t r = 0U; r < kRounds; ++r) {
+                    seeds[t * kRounds + r] = 0x55AA0000ULL + t * 100ULL + r;
                 }
-                red ^= rotl64(wacc, static_cast<unsigned>(t & 63U));
+            }
+            const auto chain_results = compute_integer_reference_interleaved(seeds, inner);
+            std::uint64_t red = 0ULL;
+            for (std::uint32_t t = 0U; t < tc; ++t) {
+                std::uint64_t worker_acc = 0ULL;
+                for (std::uint32_t r = 0U; r < kRounds; ++r) {
+                    worker_acc ^= chain_results[t * kRounds + r];
+                }
+                red ^= rotl64(worker_acc, static_cast<unsigned>(t & 63U));
             }
             p->expected_worker_int.push_back(red);
             if (!p->pool.start(err)) {
@@ -1490,69 +1453,38 @@ std::vector<CpuWorkloadOps> build_p0_cpu_suite(RunProfile profile,
             }
             return p;
         };
-        w.setup_workers = [](PreparedWorkload& base,
-                             const std::vector<std::int32_t>& target_cores,
-                             const PinFn& pin_fn,
-                             const ObserveCpuFn& observe_cpu_fn,
-                             std::vector<WorkerCoreSample>* setup_observations_out,
-                             std::string& error_out) -> bool {
-            auto& p = static_cast<MultiCorePrepared&>(base);
-            return pin_multicore_workers(
-                p, target_cores, pin_fn, observe_cpu_fn, setup_observations_out, error_out);
-        };
+        w.setup_workers = setup_multicore_worker_pool;
         w.run_slice = [](PreparedWorkload& base,
                          const std::vector<std::int32_t>& target_cores,
                          const PinFn& pin_fn,
                          const std::atomic<bool>& cancel) -> SliceExecution {
-            auto& p = static_cast<MultiCorePrepared&>(base);
-            SliceExecution ex{};
-            if (cancel.load(std::memory_order_relaxed)) {
-                ex.error_reason = "Cancelled";
-                return ex;
-            }
-            if (!p.workers_pinned) {
-                std::string pin_err;
-                if (!pin_multicore_workers(p, target_cores, pin_fn, p.observe_cpu_fn, nullptr, pin_err)) {
-                    ex.error_reason = pin_err.empty() ? "Failed to pin persistent workers" : pin_err;
-                    return ex;
-                }
-                if (cancel.load(std::memory_order_relaxed)) {
-                    ex.error_reason = "Cancelled";
-                    return ex;
-                }
-            }
-            const bool ran = p.pool.dispatch([&](std::uint32_t index) {
-                WorkerSlot& slot = p.slots[index];
-                const auto before_cpu =
-                    p.observe_cpu_fn ? p.observe_cpu_fn() : slot.pin_before_cpu;
-                std::uint64_t sum = 0ULL;
-                for (std::uint32_t round = 0; round < p.rounds; ++round) {
-                    if (cancel.load(std::memory_order_relaxed)) break;
-                    sum ^= kernel_integer_alu(0x55AA0000ULL + index * 100ULL + round, p.inner_iters);
-                }
-                const auto after_cpu =
-                    p.observe_cpu_fn ? p.observe_cpu_fn() : slot.pin_after_cpu;
-                slot.int_result = sum;
-                slot.observation = finalize_worker_sample(index, slot, before_cpu, after_cpu);
-            });
-            if (!ran) {
-                ex.error_reason = "Failed to run benchmark workers";
-                return ex;
-            }
-            if (cancel.load(std::memory_order_relaxed)) {
-                ex.error_reason = "Cancelled";
-                return ex;
-            }
-            std::uint64_t red = 0ULL;
-            ex.worker_observations.reserve(p.threads);
-            for (std::uint32_t t = 0U; t < p.threads; ++t) {
-                red ^= rotl64(p.slots[t].int_result, static_cast<unsigned>(t & 63U));
-                ex.worker_observations.push_back(p.slots[t].observation);
-            }
-            ex.ok = true;
-            ex.work_completed = static_cast<std::uint64_t>(p.threads) * p.rounds * p.inner_iters * kIntegerOpsPerIteration;
-            ex.actual_digest = format_u64_hex_lower(red);
-            return ex;
+            return run_multicore_persistent(
+                base,
+                target_cores,
+                pin_fn,
+                cancel,
+                [](MultiCorePrepared& p,
+                   WorkerSlot& slot,
+                   std::uint32_t index,
+                   const std::atomic<bool>& cancel_flag) {
+                    std::uint64_t sum = 0ULL;
+                    for (std::uint32_t round = 0U; round < p.rounds; ++round) {
+                        if (cancel_flag.load(std::memory_order_relaxed)) break;
+                        sum ^= kernel_integer_alu(0x55AA0000ULL + index * 100ULL + round,
+                                                  p.inner_iters);
+                    }
+                    slot.int_result = sum;
+                },
+                [](MultiCorePrepared& p, SliceExecution& ex) {
+                    std::uint64_t red = 0ULL;
+                    for (std::uint32_t t = 0U; t < p.threads; ++t) {
+                        red ^= rotl64(p.slots[t].int_result, static_cast<unsigned>(t & 63U));
+                    }
+                    ex.ok = true;
+                    ex.work_completed = static_cast<std::uint64_t>(p.threads) * p.rounds *
+                                        p.inner_iters * kIntegerOpsPerIteration;
+                    ex.actual_digest = format_u64_hex_lower(red);
+                });
         };
         w.validate = [](const PreparedWorkload& base, const SliceExecution& ex) -> ValidationReport {
             const auto& p = static_cast<const MultiCorePrepared&>(base);

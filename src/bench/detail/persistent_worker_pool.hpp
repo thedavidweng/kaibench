@@ -3,12 +3,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
-#include <utility>
+#include <type_traits>
 #include <vector>
 
 #if defined(__x86_64__)
@@ -51,10 +51,16 @@ public:
         if (!started_ || threads_.size() != thread_count_) {
             return false;
         }
-        std::function<void(std::uint32_t)> fn = std::forward<Task>(task);
-        current_task_.store(&fn, std::memory_order_relaxed);
+        using TaskType = std::remove_cv_t<std::remove_reference_t<Task>>;
+        static_assert(std::is_object_v<TaskType>);
+        static_assert(std::is_invocable_v<const TaskType&, std::uint32_t>);
+        const TaskType* task_ptr = std::addressof(task);
+        const DispatchTaskView view{task_ptr, &invoke_task<TaskType>};
+        current_task_.store(&view, std::memory_order_relaxed);
         pending_.store(thread_count_, std::memory_order_relaxed);
         worker_exception_.store(false, std::memory_order_relaxed);
+        const std::uint64_t generation = dispatch_generation_.fetch_add(1U, std::memory_order_relaxed) + 1U;
+        done_state_.store(encode_done_state(generation, kDoneIdle), std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(work_mutex_);
             epoch_.fetch_add(1ULL, std::memory_order_release);
@@ -64,16 +70,29 @@ public:
         for (std::uint32_t spin = 0U; spin < 512U; ++spin) {
             if (pending_.load(std::memory_order_acquire) == 0U) {
                 current_task_.store(nullptr, std::memory_order_relaxed);
-                return !worker_exception_.load(std::memory_order_relaxed);
+                return !worker_exception_.load(std::memory_order_acquire);
             }
             cpu_relax();
         }
-        std::unique_lock<std::mutex> lock(done_mutex_);
-        cv_done_.wait(lock, [&] {
-            return pending_.load(std::memory_order_acquire) == 0U;
-        });
+        const std::uint64_t idle_state = encode_done_state(generation, kDoneIdle);
+        const std::uint64_t waiting_state = encode_done_state(generation, kDoneWaiting);
+        const std::uint64_t completed_state = encode_done_state(generation, kDoneCompleted);
+        std::uint64_t observed = done_state_.load(std::memory_order_acquire);
+        if (observed != completed_state) {
+            if (observed == idle_state &&
+                done_state_.compare_exchange_strong(
+                    observed, waiting_state, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                observed = waiting_state;
+            }
+            if (observed == waiting_state) {
+                std::unique_lock<std::mutex> lock(done_mutex_);
+                cv_done_.wait(lock, [&] {
+                    return done_state_.load(std::memory_order_acquire) == completed_state;
+                });
+            }
+        }
         current_task_.store(nullptr, std::memory_order_relaxed);
-        return !worker_exception_.load(std::memory_order_relaxed);
+        return !worker_exception_.load(std::memory_order_acquire);
     }
 
     void stop() noexcept {
@@ -96,6 +115,57 @@ public:
     }
 
 private:
+    struct DispatchTaskView {
+        const void* ctx;
+        void (*fn)(const void*, std::uint32_t);
+    };
+
+    template <class Task>
+    static void invoke_task(const void* ctx, std::uint32_t index) {
+        (*static_cast<const Task*>(ctx))(index);
+    }
+
+    static constexpr std::uint64_t kDoneIdle = 0ULL;
+    static constexpr std::uint64_t kDoneWaiting = 1ULL;
+    static constexpr std::uint64_t kDoneCompleted = 2ULL;
+
+    static constexpr std::uint64_t encode_done_state(std::uint64_t generation,
+                                                     std::uint64_t state) noexcept {
+        return (generation << 2U) | state;
+    }
+
+    void complete_dispatch(std::uint64_t generation) noexcept {
+        const std::uint64_t idle_state = encode_done_state(generation, kDoneIdle);
+        const std::uint64_t waiting_state = encode_done_state(generation, kDoneWaiting);
+        const std::uint64_t completed_state = encode_done_state(generation, kDoneCompleted);
+        std::uint64_t observed = done_state_.load(std::memory_order_acquire);
+        while (true) {
+            if (observed == idle_state) {
+                if (done_state_.compare_exchange_weak(
+                        observed, completed_state, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return;
+                }
+                continue;
+            }
+            if (observed != waiting_state) {
+                return;
+            }
+            bool should_notify = false;
+            {
+                std::lock_guard<std::mutex> lock(done_mutex_);
+                observed = done_state_.load(std::memory_order_acquire);
+                if (observed == waiting_state) {
+                    done_state_.store(completed_state, std::memory_order_release);
+                    should_notify = true;
+                }
+            }
+            if (should_notify) {
+                cv_done_.notify_one();
+            }
+            return;
+        }
+    }
+
     static void cpu_relax() noexcept {
 #if defined(__x86_64__)
         _mm_pause();
@@ -116,7 +186,11 @@ private:
                     if (epoch != seen_epoch || stop_.load(std::memory_order_acquire)) {
                         break;
                     }
-                    cpu_relax();
+                    if ((spin & 31U) == 31U) {
+                        std::this_thread::yield();
+                    } else {
+                        cpu_relax();
+                    }
                 }
                 if (epoch == seen_epoch && !stop_.load(std::memory_order_acquire)) {
                     std::unique_lock<std::mutex> lock(work_mutex_);
@@ -134,26 +208,22 @@ private:
                 continue;
             }
             seen_epoch = epoch;
-            const std::function<void(std::uint32_t)>* task =
-                current_task_.load(std::memory_order_acquire);
+            const std::uint64_t generation = dispatch_generation_.load(std::memory_order_acquire);
+            const DispatchTaskView* task = current_task_.load(std::memory_order_acquire);
             bool threw = false;
-            if (task != nullptr && *task) {
+            if (task != nullptr && task->fn != nullptr) {
                 try {
-                    (*task)(index);
+                    task->fn(task->ctx, index);
                 } catch (...) {
                     threw = true;
                 }
             }
             if (threw) {
-                worker_exception_.store(true, std::memory_order_relaxed);
+                worker_exception_.store(true, std::memory_order_release);
             }
-            std::uint32_t remaining;
-            {
-                std::lock_guard<std::mutex> lock(done_mutex_);
-                remaining = pending_.fetch_sub(1U, std::memory_order_release);
-            }
+            const std::uint32_t remaining = pending_.fetch_sub(1U, std::memory_order_acq_rel);
             if (remaining == 1U) {
-                cv_done_.notify_one();
+                complete_dispatch(generation);
             }
         }
     }
@@ -163,7 +233,9 @@ private:
     std::atomic<std::uint32_t> pending_{0U};
     std::atomic<bool> stop_{false};
     std::atomic<bool> worker_exception_{false};
-    std::atomic<const std::function<void(std::uint32_t)>*> current_task_{nullptr};
+    std::atomic<std::uint64_t> dispatch_generation_{0ULL};
+    std::atomic<std::uint64_t> done_state_{0ULL};
+    std::atomic<const DispatchTaskView*> current_task_{nullptr};
     std::mutex work_mutex_{};
     std::mutex done_mutex_{};
     std::condition_variable cv_work_{};
