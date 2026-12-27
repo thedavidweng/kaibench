@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "font_backend": "freetype (host: embedded Noto Sans subsets)",
-  "renderer_inputs_sha256": "27f1612a41fbc471643240ed94fb866f3abb7e928e4f64776c409296f32ce60f",
+  "renderer_inputs_sha256": "ab2fd95690734b48b9b1f5f686fd89b232fd8c42e020ac4704603b8dc140ce38",
   "screenshots": {
     "01_overview_idle_1280x720.png": {
       "sha256": "b0d57c8aca988ec40e5e3edb72d43ba6f768c7255d0368ea9ef68d35e8126470",

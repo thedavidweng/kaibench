@@ -42,6 +42,23 @@ inline void fill_span_words(std::uint32_t* row,
     }
 }
 
+
+inline std::uint32_t div255_round(std::uint32_t t) noexcept {
+    return ((t + 128U) + ((t + 127U) >> 8U)) >> 8U;
+}
+
+inline std::uint32_t blend_uncovered_word(std::uint32_t dst_px,
+                                          std::uint32_t src_rb,
+                                          std::uint32_t src_g,
+                                          std::uint32_t eff_alpha) noexcept {
+    const std::uint32_t inv = 255U - eff_alpha;
+    std::uint32_t rb = (dst_px & 0x00FF00FFU) * inv + src_rb * eff_alpha;
+    rb = (rb + 0x00800080U) + (((rb + 0x007F007FU) >> 8U) & 0x00FF00FFU);
+    rb = (rb >> 8U) & 0x00FF00FFU;
+    const std::uint32_t g = div255_round(((dst_px >> 8U) & 0xFFU) * inv + src_g * eff_alpha);
+    return 0xFF000000U | rb | (g << 8U);
+}
+
 /// floor(a / 8) for any sign of a.
 inline std::int64_t floor_div8(std::int64_t a) noexcept {
     const std::int64_t q = a / 8;

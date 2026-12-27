@@ -509,8 +509,10 @@ std::vector<InfoRow> host_profile_detail_rows(const platform::HostProfile* profi
             }
         };
         const bool integrity_failed = cap->status == platform::AllocationCapabilityStatus::IntegrityFailed;
-        const auto verified = cap->largest_verified_bytes ? cap->largest_verified_bytes
-            : (cap->status == platform::AllocationCapabilityStatus::Ok ? cap->mapped_bytes : std::nullopt);
+        std::optional<std::uint64_t> verified = cap->largest_verified_bytes;
+        if (!verified && cap->status == platform::AllocationCapabilityStatus::Ok) {
+            verified = cap->mapped_bytes;
+        }
         add_size(Str::HostRowLargestTested, verified, integrity_failed);
         add_size(Str::HostRowAllocationReserved, cap->largest_reserved_bytes);
         const Str attempt = cap->stop_reason == "allocation_failed" ? Str::HostRowAllocationFailed

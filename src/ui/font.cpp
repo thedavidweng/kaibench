@@ -73,11 +73,19 @@ public:
                       std::int32_t size_px,
                       std::optional<FontSlot> active_slot = std::nullopt) {
         const i18n::Language lang = i18n::current_language();
+        if (codepoint < 0x80U) {
+            if (const AsciiGlyphEntry* entry = ascii_entry(lang, size_px)) {
+                if (const Glyph* cached = entry->glyphs[codepoint]) {
+                    return {*cached, entry->slots[codepoint]};
+                }
+            }
+        }
         // A codepoint no face covers renders the Standard face's missing-glyph box.
         const FontSlot slot = resolve_slot(codepoint, lang, active_slot);
         const std::uint64_t key = (static_cast<std::uint64_t>(size_px) << 32U) |
                                   (static_cast<std::uint64_t>(slot) << 24U) | codepoint;
         if (const auto it = glyphs_.find(key); it != glyphs_.end()) {
+            remember_ascii_glyph(lang, size_px, codepoint, &it->second, slot);
             return {it->second, slot};
         }
         const auto slot_index = static_cast<std::size_t>(slot);
@@ -104,12 +112,57 @@ public:
             const unsigned char* src = bmp.buffer + static_cast<std::ptrdiff_t>(row) * bmp.pitch;
             std::copy(src, src + g.width, g.coverage.begin() + static_cast<std::ptrdiff_t>(row) * g.width);
         }
-        return {glyphs_.emplace(key, std::move(g)).first->second, slot};
+        const Glyph& stored = glyphs_.emplace(key, std::move(g)).first->second;
+        remember_ascii_glyph(lang, size_px, codepoint, &stored, slot);
+        return {stored, slot};
     }
 
 private:
     static constexpr std::uint8_t kSlotUnresolved = 0xFFU;
     static constexpr std::uint8_t kSlotMissing = 0xFEU;
+    static constexpr std::size_t kAsciiCacheSlots = 32U;
+
+    struct AsciiGlyphEntry {
+        bool valid{false};
+        i18n::Language lang{i18n::Language::En};
+        std::int32_t size_px{0};
+        std::array<const Glyph*, 0x80U> glyphs{};
+        std::array<FontSlot, 0x80U> slots{};
+    };
+
+    const AsciiGlyphEntry* ascii_entry(i18n::Language lang, std::int32_t size_px) const {
+        const AsciiGlyphEntry& entry = ascii_glyph_entries_[ascii_entry_index(lang, size_px)];
+        return entry.valid && entry.lang == lang && entry.size_px == size_px ? &entry : nullptr;
+    }
+
+    void remember_ascii_glyph(i18n::Language lang,
+                              std::int32_t size_px,
+                              std::uint32_t codepoint,
+                              const Glyph* glyph,
+                              FontSlot slot) {
+        if (codepoint >= 0x80U) {
+            return;
+        }
+        AsciiGlyphEntry& entry = ascii_glyph_entries_[ascii_entry_index(lang, size_px)];
+        if (entry.valid && entry.lang == lang && entry.size_px == size_px) {
+            entry.glyphs[codepoint] = glyph;
+            entry.slots[codepoint] = slot;
+            return;
+        }
+        entry.valid = true;
+        entry.lang = lang;
+        entry.size_px = size_px;
+        entry.glyphs.fill(nullptr);
+        entry.glyphs[codepoint] = glyph;
+        entry.slots[codepoint] = slot;
+    }
+
+    static constexpr std::size_t ascii_entry_index(i18n::Language lang,
+                                                   std::int32_t size_px) noexcept {
+        const std::uint32_t key = static_cast<std::uint32_t>(size_px) * 33U +
+                                  static_cast<std::uint32_t>(lang) * 29U;
+        return key & (kAsciiCacheSlots - 1U);
+    }
 
     bool has_glyph(FontSlot slot, std::uint32_t codepoint) const {
         FT_Face face = faces_[static_cast<std::size_t>(slot)];
@@ -175,6 +228,7 @@ private:
     std::array<std::unordered_map<std::uint32_t, std::uint8_t>, i18n::kLanguageCount>
         non_ascii_slots_{};
     std::unordered_map<std::uint64_t, Glyph> glyphs_{};
+    std::array<AsciiGlyphEntry, kAsciiCacheSlots> ascii_glyph_entries_{};
 };
 
 GlyphCache& glyph_cache() {
