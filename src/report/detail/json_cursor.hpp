@@ -427,43 +427,6 @@ public:
 
     // Reads an object key. Keys without escapes or control characters are returned as
     // zero-copy views into the source; escaped keys are decoded into stable storage.
-    static inline std::uint64_t load_u64_unaligned(const char* p) noexcept {
-        std::uint64_t v = 0;
-        std::memcpy(&v, p, 8);
-        return v;
-    }
-
-    // Schema keys repeat across repeated objects, so FNV-1a results are memoized by
-    // content: a parallel-multiplication fingerprint selects a direct-mapped slot and
-    // an exact string comparison guards reuse, keeping reuse semantically transparent.
-    std::uint64_t memoized_key_hash(std::string_view key) {
-        const std::size_t len = key.size();
-        std::uint64_t fp = 0;
-        if (len >= 8U) {
-            const std::uint64_t first = load_u64_unaligned(key.data());
-            const std::uint64_t last = load_u64_unaligned(key.data() + len - 8U);
-            fp = (first * 0x9E3779B97F4A7C15ULL) ^ (last * 0xC2B2AE3D27D4EB4FULL) ^
-                 (len * 0x165667B19E3779F9ULL);
-        } else {
-            std::uint64_t packed = 0;
-            for (std::size_t i = 0; i < len; ++i) {
-                packed |= static_cast<std::uint64_t>(static_cast<unsigned char>(key[i])) << (i * 8U);
-            }
-            fp = (packed * 0x9E3779B97F4A7C15ULL) ^ (len * 0x165667B19E3779F9ULL);
-        }
-        const std::size_t slot =
-            static_cast<std::size_t>(fp ^ (fp >> 32U)) & (kKeyMemoSize - 1U);
-        KeyMemoSlot& sl = key_memo_[slot];
-        if (sl.fp == fp && sl.key.size() == len && sl.key.data() != nullptr && sl.key == key) {
-            return sl.fnv;
-        }
-        const std::uint64_t h = fnv1a_hash(key);
-        sl.key = key;
-        sl.fp = fp;
-        sl.fnv = h;
-        return h;
-    }
-
     bool read_key(std::string_view& key) {
         if (pos_ >= s_.size() || s_[pos_] != '"') {
             return fail("Expected '\"'");
@@ -471,13 +434,24 @@ public:
         ++pos_;
         const char* base = s_.data();
         const std::size_t start = pos_;
-        const char* stop = json_scan_string_special(base + pos_, base + s_.size());
-        if (stop != base + s_.size() && *stop == '"') {
-            key = std::string_view(base + start, static_cast<std::size_t>(stop - base) - start);
-            pos_ = static_cast<std::size_t>(stop - base) + 1U;
-            pending_key_hash_ = memoized_key_hash(key);
-            key_hash_pending_ = true;
-            return true;
+        std::uint64_t h = 14695981039346656037ULL;
+        std::size_t scan = pos_;
+        const std::size_t size = s_.size();
+        while (scan < size) {
+            const unsigned char ch = static_cast<unsigned char>(base[scan]);
+            if (ch == '"') {
+                key = std::string_view(base + start, scan - start);
+                pos_ = scan + 1;
+                pending_key_hash_ = h;
+                key_hash_pending_ = true;
+                return true;
+            }
+            if (ch == '\\' || json_control_lut[ch]) {
+                break;
+            }
+            h ^= ch;
+            h *= 1099511628211ULL;
+            ++scan;
         }
         key_buf_.clear();
         pos_ = start - 1U;
@@ -1021,17 +995,9 @@ private:
     std::string err_{};
     std::string key_buf_{};
     std::string scratch_{};
-    struct KeyMemoSlot {
-        std::string_view key{};
-        std::uint64_t fp{0};
-        std::uint64_t fnv{0};
-    };
-    static constexpr std::size_t kKeyMemoSize = 128U;
-
     std::vector<SeenKey> seen_keys_{};
     std::deque<std::string> escaped_keys_{};
     std::vector<ObjectKeyFrame> object_frames_{};
-    std::array<KeyMemoSlot, 128U> key_memo_{};
     std::vector<bool> array_stack_{};
     bool empty_check_{false};
     std::uint64_t last_key_hash_{0};
