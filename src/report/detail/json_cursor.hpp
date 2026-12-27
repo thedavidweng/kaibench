@@ -57,7 +57,7 @@ inline const char* json_scan_string_special(const char* p, const char* end) noex
     constexpr std::uint64_t quote_bits = 0x2222222222222222ULL;   // '"'
     constexpr std::uint64_t slash_bits = 0x5C5C5C5C5C5C5C5CULL;   // '\\'
     constexpr std::uint64_t top3 = 0xE0E0E0E0E0E0E0E0ULL;
-    while (p + 8 <= end) {
+    while (end - p >= 8) {
         std::uint64_t x = 0;
         std::memcpy(&x, p, 8);
         const std::uint64_t quotes = x ^ quote_bits;
