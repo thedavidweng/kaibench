@@ -75,14 +75,30 @@ private:
 
 #include "bench/detail/storage_pattern.inc"
 
+void mix_digest_sample(const std::uint8_t* buf,
+                       std::size_t len,
+                       std::size_t off,
+                       std::uint64_t& h) noexcept {
+    std::uint64_t word = 0ULL;
+    const std::size_t copy_n = std::min<std::size_t>(sizeof(word), len - off);
+    std::memcpy(&word, buf + off, copy_n);
+    h ^= word + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+}
+
 void mix_stream_digest(const std::uint8_t* buf, std::size_t len, std::uint64_t& h) noexcept {
     // Sample every 64-byte cache line plus exact boundary bytes so every 4 KiB page is touched
     // without bottlenecking high-speed SD Express sequential reads on byte-serial hashing.
-    for (std::size_t off = 0U; off < len; off += 64U) {
-        std::uint64_t word = 0ULL;
-        const std::size_t copy_n = std::min<std::size_t>(sizeof(word), len - off);
-        std::memcpy(&word, buf + off, copy_n);
-        h ^= word + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+    std::size_t off = 0U;
+    while (off + 256U <= len) {
+        mix_digest_sample(buf, len, off, h);
+        mix_digest_sample(buf, len, off + 64U, h);
+        mix_digest_sample(buf, len, off + 128U, h);
+        mix_digest_sample(buf, len, off + 192U, h);
+        off += 256U;
+    }
+    while (off < len) {
+        mix_digest_sample(buf, len, off, h);
+        off += 64U;
     }
     if (len > 0U) {
         h ^= static_cast<std::uint64_t>(buf[len - 1U]) * 1099511628211ULL;
@@ -130,6 +146,54 @@ bool read_all_fd(int fd, std::uint8_t* data, std::size_t len, int& err_out) noex
     }
     return true;
 }
+
+class ScopedFd {
+public:
+    ScopedFd() noexcept = default;
+    explicit ScopedFd(int fd) noexcept : fd_(fd) {}
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : fd_(other.release()) {}
+    ScopedFd& operator=(ScopedFd&& other) noexcept {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+    ~ScopedFd() {
+        if (fd_ >= 0) {
+            (void)::close(fd_);
+        }
+    }
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return fd_ >= 0; }
+
+    [[nodiscard]] int release() noexcept {
+        const int fd = fd_;
+        fd_ = -1;
+        return fd;
+    }
+
+    void reset(int fd = -1) noexcept {
+        if (fd_ >= 0) {
+            (void)::close(fd_);
+        }
+        fd_ = fd;
+    }
+
+    int close() noexcept {
+        if (fd_ < 0) {
+            return 0;
+        }
+        const int fd = fd_;
+        fd_ = -1;
+        return ::close(fd);
+    }
+
+private:
+    int fd_{-1};
+};
 
 bool is_allowed_storage_temp_dir(const std::string& dir) noexcept {
     if (dir.empty()) return false;
@@ -203,6 +267,7 @@ bool is_safe_relative_storage_name(std::string_view name) noexcept {
 bool verify_written_file_blocks(const std::string& path,
                                 std::uint64_t expected_size,
                                 std::size_t pattern_period,
+                                std::vector<std::uint8_t>& buf,
                                 std::string& actual_out,
                                 std::string& expected_out,
                                 std::string& detail_out) {
@@ -220,8 +285,8 @@ bool verify_written_file_blocks(const std::string& path,
         return false;
     }
 
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+    ScopedFd fd(::open(path.c_str(), O_RDONLY));
+    if (!fd) {
         actual_out = "open_failed";
         expected_out = "readable";
         detail_out = "Failed to reopen written file for read-back verification";
@@ -236,7 +301,9 @@ bool verify_written_file_blocks(const std::string& path,
         (expected_size >= kAlign4K) ? (expected_size - kAlign4K) : 0ULL,
     };
 
-    std::vector<std::uint8_t> buf(kAlign4K, 0U);
+    if (buf.size() < kAlign4K) {
+        buf.resize(kAlign4K, 0U);
+    }
     std::uint64_t actual_hash = 14695981039346656037ULL;
     std::uint64_t expected_hash = 14695981039346656037ULL;
     bool pattern_matches = true;
@@ -244,14 +311,12 @@ bool verify_written_file_blocks(const std::string& path,
     for (std::uint64_t off : offsets) {
         const std::size_t len = static_cast<std::size_t>(
             std::min<std::uint64_t>(kAlign4K, expected_size - off));
-        if (::lseek(fd, static_cast<off_t>(off), SEEK_SET) < 0) {
-            ::close(fd);
+        if (::lseek(fd.get(), static_cast<off_t>(off), SEEK_SET) < 0) {
             detail_out = "lseek failed during read-back verification";
             return false;
         }
         int io_err = 0;
-        if (!read_all_fd(fd, buf.data(), len, io_err)) {
-            ::close(fd);
+        if (!read_all_fd(fd.get(), buf.data(), len, io_err)) {
             detail_out = "read failed during read-back verification";
             return false;
         }
@@ -287,7 +352,7 @@ bool verify_written_file_blocks(const std::string& path,
         }
         pattern_matches = pattern_matches && wide_match;
     }
-    ::close(fd);
+    (void)fd.close();
 
     if (pattern_matches) {
         expected_hash = actual_hash;
@@ -316,8 +381,8 @@ bool populate_reference_file(const std::string& path,
                              const AlignedBuffer4K& chunk_buf,
                              std::uint64_t total_bytes,
                              std::string& err_out) {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
+    ScopedFd fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    if (!fd) {
         err_out = std::string("Failed to create temp benchmark file: ") + std::strerror(errno);
         return false;
     }
@@ -326,16 +391,15 @@ bool populate_reference_file(const std::string& path,
     while (done < total_bytes) {
         const auto n = static_cast<std::size_t>(
             std::min<std::uint64_t>(chunk_buf.size(), total_bytes - done));
-        if (!write_all_fd(fd, chunk_buf.data(), n, io_err)) {
-            ::close(fd);
+        if (!write_all_fd(fd.get(), chunk_buf.data(), n, io_err)) {
             ::unlink(path.c_str());
             err_out = std::string("Failed to populate temp benchmark file: ") + std::strerror(io_err);
             return false;
         }
         done += n;
     }
-    (void)::fsync(fd);
-    if (::close(fd) != 0) {
+    (void)::fsync(fd.get());
+    if (fd.close() != 0) {
         ::unlink(path.c_str());
         err_out = "Failed to close temp benchmark file";
         return false;
@@ -346,6 +410,7 @@ bool populate_reference_file(const std::string& path,
 struct StoragePreparedState : PreparedWorkload {
     StorageTempGuard guard;
     AlignedBuffer4K buffer;
+    std::vector<std::uint8_t> verify_buffer{};
     std::string primary_file{};
     std::uint64_t dataset_bytes{0};
     std::size_t block_bytes{0};
@@ -362,7 +427,7 @@ struct StoragePreparedState : PreparedWorkload {
     bool last_validation_ok{false};
 
     StoragePreparedState(std::string temp_dir, std::size_t buf_bytes)
-        : guard(std::move(temp_dir)), buffer(buf_bytes) {
+        : guard(std::move(temp_dir)), buffer(buf_bytes), verify_buffer(kAlign4K, 0U) {
         fill_incompressible_pattern(buffer.data(), buffer.size());
     }
 };
@@ -393,6 +458,16 @@ StructuredError make_io_error(const char* code, int err_num, const std::string& 
         err_num != 0 ? (reason + ": " + std::strerror(err_num)) : reason,
         ctx,
     };
+}
+
+SliceExecution io_fail(const char* code,
+                       int err_num,
+                       const std::string& message,
+                       const std::string& test_id,
+                       const char* reason,
+                       std::uint64_t work_completed = 0ULL) {
+    return SliceExecution{false, work_completed, "", reason, std::nullopt, "",
+                          make_io_error(code, err_num, message, test_id)};
 }
 
 CpuWorkloadOps make_seq_write_op(RunProfile profile,
@@ -479,21 +554,19 @@ CpuWorkloadOps make_seq_write_op(RunProfile profile,
         auto& st = static_cast<StoragePreparedState&>(base);
         ::unlink(st.primary_file.c_str());
 
-        const int fd = ::open(st.primary_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
+        ScopedFd fd(::open(st.primary_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+        if (!fd) {
             const int e = errno;
-            return SliceExecution{false, 0ULL, "", "open failed", std::nullopt, "",
-                                  make_io_error("OPEN_FAILED", e, "Failed to open temp file for write", test_id)};
+            return io_fail("OPEN_FAILED", e, "Failed to open temp file for write", test_id, "open failed");
         }
 
         if (st.use_presize) {
-            if (::ftruncate(fd, static_cast<off_t>(st.dataset_bytes)) != 0 ||
-                ::lseek(fd, 0, SEEK_SET) < 0) {
+            if (::ftruncate(fd.get(), static_cast<off_t>(st.dataset_bytes)) != 0 ||
+                ::lseek(fd.get(), 0, SEEK_SET) < 0) {
                 const int e = errno;
-                ::close(fd);
                 ::unlink(st.primary_file.c_str());
-                return SliceExecution{false, 0ULL, "", "ftruncate failed", std::nullopt, "",
-                                      make_io_error("FTRUNCATE_FAILED", e, "Failed to pre-size temp file", test_id)};
+                return io_fail("FTRUNCATE_FAILED", e, "Failed to pre-size temp file", test_id,
+                               "ftruncate failed");
             }
         }
 
@@ -505,23 +578,20 @@ CpuWorkloadOps make_seq_write_op(RunProfile profile,
         while (written < st.dataset_bytes) {
             if (since_poll >= 4ULL * 1024ULL * 1024ULL &&
                 cancel_flag.load(std::memory_order_acquire)) {
-                ::close(fd);
                 ::unlink(st.primary_file.c_str());
                 return SliceExecution{false, written, "", "Cancelled"};
             }
             const auto chunk = static_cast<std::size_t>(
                 std::min<std::uint64_t>(st.block_bytes, st.dataset_bytes - written));
-            if (!write_all_fd(fd, st.buffer.data(), chunk, io_err)) {
-                ::close(fd);
+            if (!write_all_fd(fd.get(), st.buffer.data(), chunk, io_err)) {
                 ::unlink(st.primary_file.c_str());
-                return SliceExecution{false, 0ULL, "", "write failed", std::nullopt, "",
-                                      make_io_error("WRITE_FAILED", io_err, "Sequential write failed", test_id)};
+                return io_fail("WRITE_FAILED", io_err, "Sequential write failed", test_id,
+                               "write failed");
             }
             written += chunk;
             since_poll += chunk;
             if (since_poll >= 4ULL * 1024ULL * 1024ULL) {
                 if (cancel_flag.load(std::memory_order_acquire)) {
-                    ::close(fd);
                     ::unlink(st.primary_file.c_str());
                     return SliceExecution{false, written, "", "Cancelled"};
                 }
@@ -529,28 +599,26 @@ CpuWorkloadOps make_seq_write_op(RunProfile profile,
             }
         }
 
-        if (st.use_fsync && call_measured_fsync(st, fd) != 0) {
+        if (st.use_fsync && call_measured_fsync(st, fd.get()) != 0) {
             const int e = errno;
-            ::close(fd);
             ::unlink(st.primary_file.c_str());
-            return SliceExecution{false, 0ULL, "", "fsync failed", std::nullopt, "",
-                                  make_io_error("FSYNC_FAILED", e, "fsync failed on sequential write", test_id)};
+            return io_fail("FSYNC_FAILED", e, "fsync failed on sequential write", test_id,
+                           "fsync failed");
         }
 
-        if (::close(fd) != 0) {
+        if (fd.close() != 0) {
             const int e = errno;
             ::unlink(st.primary_file.c_str());
-            return SliceExecution{false, 0ULL, "", "close failed", std::nullopt, "",
-                                  make_io_error("CLOSE_FAILED", e, "close failed on sequential write", test_id)};
+            return io_fail("CLOSE_FAILED", e, "close failed on sequential write", test_id,
+                           "close failed");
         }
         const std::uint64_t t1 = st.now_ns();
 
         if (st.inject_corruption) {
-            const int cfd = ::open(st.primary_file.c_str(), O_WRONLY);
-            if (cfd >= 0) {
+            ScopedFd cfd(::open(st.primary_file.c_str(), O_WRONLY));
+            if (cfd) {
                 const std::uint8_t bad = static_cast<std::uint8_t>(storage_pattern_byte(0U) ^ 0xFFU);
-                inject_corrupt_byte(cfd, bad);
-                ::close(cfd);
+                inject_corrupt_byte(cfd.get(), bad);
             }
         }
 
@@ -565,7 +633,7 @@ CpuWorkloadOps make_seq_write_op(RunProfile profile,
         auto& st = const_cast<StoragePreparedState&>(static_cast<const StoragePreparedState&>(base));
         std::string act, exp, detail;
         const bool ok = verify_written_file_blocks(
-            st.primary_file, st.dataset_bytes, st.block_bytes, act, exp, detail);
+            st.primary_file, st.dataset_bytes, st.block_bytes, st.verify_buffer, act, exp, detail);
         ::unlink(st.primary_file.c_str());
         return ValidationReport{true, ok, exp, act, detail};
     };
@@ -642,11 +710,10 @@ CpuWorkloadOps make_seq_read_op(RunProfile profile,
             return nullptr;
         }
         if (corrupt) {
-            const int cfd = ::open(st->primary_file.c_str(), O_WRONLY);
-            if (cfd >= 0) {
+            ScopedFd cfd(::open(st->primary_file.c_str(), O_WRONLY));
+            if (cfd) {
                 const std::uint8_t bad = static_cast<std::uint8_t>(storage_pattern_byte(0U) ^ 0xFFU);
-                inject_corrupt_byte(cfd, bad);
-                ::close(cfd);
+                inject_corrupt_byte(cfd.get(), bad);
             }
         }
         return st;
@@ -657,11 +724,11 @@ CpuWorkloadOps make_seq_read_op(RunProfile profile,
                       const std::function<void(std::int32_t, std::uint32_t&, std::uint32_t&, bool&, StructuredError&)>&,
                       const std::atomic<bool>& cancel_flag) -> SliceExecution {
         auto& st = static_cast<StoragePreparedState&>(base);
-        const int fd = ::open(st.primary_file.c_str(), O_RDONLY);
-        if (fd < 0) {
+        ScopedFd fd(::open(st.primary_file.c_str(), O_RDONLY));
+        if (!fd) {
             const int e = errno;
-            return SliceExecution{false, 0ULL, "", "open failed", std::nullopt, "",
-                                  make_io_error("OPEN_FAILED", e, "Failed to open temp file for sequential read", "storage.seq.read")};
+            return io_fail("OPEN_FAILED", e, "Failed to open temp file for sequential read",
+                           "storage.seq.read", "open failed");
         }
 
         const std::uint64_t t0 = st.now_ns();
@@ -671,20 +738,18 @@ CpuWorkloadOps make_seq_read_op(RunProfile profile,
 
         while (done < st.dataset_bytes) {
             if (cancel_flag.load(std::memory_order_acquire)) {
-                ::close(fd);
                 return SliceExecution{false, done, "", "Cancelled"};
             }
             const auto chunk = static_cast<std::size_t>(
                 std::min<std::uint64_t>(st.block_bytes, st.dataset_bytes - done));
-            if (!read_all_fd(fd, st.buffer.data(), chunk, io_err)) {
-                ::close(fd);
-                return SliceExecution{false, 0ULL, "", "read failed", std::nullopt, "",
-                                      make_io_error("READ_FAILED", io_err, "Sequential read failed", "storage.seq.read")};
+            if (!read_all_fd(fd.get(), st.buffer.data(), chunk, io_err)) {
+                return io_fail("READ_FAILED", io_err, "Sequential read failed", "storage.seq.read",
+                               "read failed");
             }
             mix_stream_digest(st.buffer.data(), chunk, digest);
             done += chunk;
         }
-        ::close(fd);
+        (void)fd.close();
         const std::uint64_t t1 = st.now_ns();
 
         SliceExecution exec{};
@@ -796,13 +861,12 @@ CpuWorkloadOps make_rand_4k_op(RunProfile profile,
             if (corrupt) {
                 std::uint64_t rng_first = kDefaultSeed;
                 const std::uint64_t first_blk = next_xorshift64(rng_first) % blocks;
-                const int cfd = ::open(st->primary_file.c_str(), O_WRONLY);
-                if (cfd >= 0) {
-                    (void)::lseek(cfd, static_cast<off_t>(first_blk * kRandBlockBytes), SEEK_SET);
+                ScopedFd cfd(::open(st->primary_file.c_str(), O_WRONLY));
+                if (cfd) {
+                    (void)::lseek(cfd.get(), static_cast<off_t>(first_blk * kRandBlockBytes), SEEK_SET);
                     const std::uint8_t bad =
                         static_cast<std::uint8_t>(st->buffer.data()[(first_blk * kRandBlockBytes) % kSeqChunkBytes] ^ 0xFFU);
-                    inject_corrupt_byte(cfd, bad);
-                    ::close(cfd);
+                    inject_corrupt_byte(cfd.get(), bad);
                 }
             }
         }
@@ -815,11 +879,10 @@ CpuWorkloadOps make_rand_4k_op(RunProfile profile,
                                        const std::atomic<bool>& cancel_flag) -> SliceExecution {
         auto& st = static_cast<StoragePreparedState&>(base);
         const std::uint64_t blocks = st.dataset_bytes / kRandBlockBytes;
-        const int fd = ::open(st.primary_file.c_str(), is_write ? O_WRONLY : O_RDONLY);
-        if (fd < 0) {
+        ScopedFd fd(::open(st.primary_file.c_str(), is_write ? O_WRONLY : O_RDONLY));
+        if (!fd) {
             const int e = errno;
-            return SliceExecution{false, 0ULL, "", "open failed", std::nullopt, "",
-                                  make_io_error("OPEN_FAILED", e, "Failed to open random 4K file", test_id)};
+            return io_fail("OPEN_FAILED", e, "Failed to open random 4K file", test_id, "open failed");
         }
 
         std::uint64_t rng = kDefaultSeed;
@@ -829,50 +892,44 @@ CpuWorkloadOps make_rand_4k_op(RunProfile profile,
 
         for (std::uint32_t i = 0U; i < st.op_count; ++i) {
             if ((i & 31U) == 0U && cancel_flag.load(std::memory_order_acquire)) {
-                ::close(fd);
                 return SliceExecution{false, i, "", "Cancelled"};
             }
             const std::uint64_t blk = next_xorshift64(rng) % blocks;
             const off_t off = static_cast<off_t>(blk * kRandBlockBytes);
-            if (::lseek(fd, off, SEEK_SET) < 0) {
+            if (::lseek(fd.get(), off, SEEK_SET) < 0) {
                 const int e = errno;
-                ::close(fd);
-                return SliceExecution{false, 0ULL, "", "lseek failed", std::nullopt, "",
-                                      make_io_error("LSEEK_FAILED", e, "lseek failed in random 4K workload", test_id)};
+                return io_fail("LSEEK_FAILED", e, "lseek failed in random 4K workload", test_id,
+                               "lseek failed");
             }
             if (is_write) {
                 const std::size_t pat_off =
                     static_cast<std::size_t>((blk * kRandBlockBytes) % kSeqChunkBytes);
-                if (!write_all_fd(fd, st.buffer.data() + pat_off, kRandBlockBytes, io_err)) {
-                    ::close(fd);
-                    return SliceExecution{false, 0ULL, "", "write failed", std::nullopt, "",
-                                          make_io_error("WRITE_FAILED", io_err, "Random 4K write failed", test_id)};
+                if (!write_all_fd(fd.get(), st.buffer.data() + pat_off, kRandBlockBytes, io_err)) {
+                    return io_fail("WRITE_FAILED", io_err, "Random 4K write failed", test_id,
+                                   "write failed");
                 }
             } else {
-                if (!read_all_fd(fd, st.buffer.data(), kRandBlockBytes, io_err)) {
-                    ::close(fd);
-                    return SliceExecution{false, 0ULL, "", "read failed", std::nullopt, "",
-                                          make_io_error("READ_FAILED", io_err, "Random 4K read failed", test_id)};
+                if (!read_all_fd(fd.get(), st.buffer.data(), kRandBlockBytes, io_err)) {
+                    return io_fail("READ_FAILED", io_err, "Random 4K read failed", test_id,
+                                   "read failed");
                 }
                 mix_stream_digest(st.buffer.data(), kRandBlockBytes, digest);
             }
         }
 
-        if (is_write && call_measured_fsync(st, fd) != 0) {
+        if (is_write && call_measured_fsync(st, fd.get()) != 0) {
             const int e = errno;
-            ::close(fd);
-            return SliceExecution{false, 0ULL, "", "fsync failed", std::nullopt, "",
-                                  make_io_error("FSYNC_FAILED", e, "fsync failed on random 4K write", test_id)};
+            return io_fail("FSYNC_FAILED", e, "fsync failed on random 4K write", test_id,
+                           "fsync failed");
         }
-        ::close(fd);
+        (void)fd.close();
         const std::uint64_t t1 = st.now_ns();
 
         if (is_write && st.inject_corruption) {
-            const int cfd = ::open(st.primary_file.c_str(), O_WRONLY);
-            if (cfd >= 0) {
+            ScopedFd cfd(::open(st.primary_file.c_str(), O_WRONLY));
+            if (cfd) {
                 const std::uint8_t bad = static_cast<std::uint8_t>(storage_pattern_byte(0U) ^ 0xFFU);
-                inject_corrupt_byte(cfd, bad);
-                ::close(cfd);
+                inject_corrupt_byte(cfd.get(), bad);
             }
         }
 
@@ -885,14 +942,14 @@ CpuWorkloadOps make_rand_4k_op(RunProfile profile,
     };
 
     op.validate = [is_write](const PreparedWorkload& base, const SliceExecution& exec) -> ValidationReport {
-        const auto& st = static_cast<const StoragePreparedState&>(base);
+        auto& st = const_cast<StoragePreparedState&>(static_cast<const StoragePreparedState&>(base));
         if (!is_write) {
             return validate_digest_match(
                 st.expected_digest, exec.actual_digest, "Random 4 KiB read digest verified");
         }
         std::string act, exp, detail;
         const bool ok = verify_written_file_blocks(
-            st.primary_file, st.dataset_bytes, kSeqChunkBytes, act, exp, detail);
+            st.primary_file, st.dataset_bytes, kSeqChunkBytes, st.verify_buffer, act, exp, detail);
         return ValidationReport{true, ok, exp, act, detail};
     };
 
@@ -988,21 +1045,20 @@ CpuWorkloadOps make_small_files_op(RunProfile profile,
                     (void)st.guard.cleanup_now();
                     return SliceExecution{false, i, "", "Cancelled"};
                 }
-                const std::string p = small_file_path(dir, i);
-                const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                if (fd < 0) {
+                const std::string path = small_file_path(dir, i);
+                ScopedFd fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+                if (!fd) {
                     const int e = errno;
                     (void)st.guard.cleanup_now();
-                    return SliceExecution{false, 0ULL, "", "open failed", std::nullopt, "",
-                                          make_io_error("OPEN_FAILED", e, "Small file create failed", test_id)};
+                    return io_fail("OPEN_FAILED", e, "Small file create failed", test_id,
+                                   "open failed");
                 }
-                if (!write_all_fd(fd, st.buffer.data(), kRandBlockBytes, io_err)) {
-                    ::close(fd);
+                if (!write_all_fd(fd.get(), st.buffer.data(), kRandBlockBytes, io_err)) {
                     (void)st.guard.cleanup_now();
-                    return SliceExecution{false, 0ULL, "", "write failed", std::nullopt, "",
-                                          make_io_error("WRITE_FAILED", io_err, "Small file 4K write failed", test_id)};
+                    return io_fail("WRITE_FAILED", io_err, "Small file 4K write failed", test_id,
+                                   "write failed");
                 }
-                ::close(fd);
+                (void)fd.close();
             }
             const std::uint64_t t1 = st.now_ns();
 
@@ -1020,21 +1076,20 @@ CpuWorkloadOps make_small_files_op(RunProfile profile,
                 (void)st.guard.cleanup_now();
                 return SliceExecution{false, 0ULL, "", "Cancelled"};
             }
-            const std::string p = small_file_path(dir, i);
-            const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd < 0) {
+            const std::string path = small_file_path(dir, i);
+            ScopedFd fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+            if (!fd) {
                 const int e = errno;
                 (void)st.guard.cleanup_now();
-                return SliceExecution{false, 0ULL, "", "setup open failed", std::nullopt, "",
-                                      make_io_error("OPEN_FAILED", e, "Small file delete setup failed", test_id)};
+                return io_fail("OPEN_FAILED", e, "Small file delete setup failed", test_id,
+                               "setup open failed");
             }
-            if (!write_all_fd(fd, st.buffer.data(), kRandBlockBytes, io_err)) {
-                ::close(fd);
+            if (!write_all_fd(fd.get(), st.buffer.data(), kRandBlockBytes, io_err)) {
                 (void)st.guard.cleanup_now();
-                return SliceExecution{false, 0ULL, "", "setup write failed", std::nullopt, "",
-                                      make_io_error("WRITE_FAILED", io_err, "Small file delete setup write failed", test_id)};
+                return io_fail("WRITE_FAILED", io_err, "Small file delete setup write failed", test_id,
+                               "setup write failed");
             }
-            ::close(fd);
+            (void)fd.close();
         }
 
         const std::uint64_t t0 = st.now_ns();
@@ -1046,8 +1101,8 @@ CpuWorkloadOps make_small_files_op(RunProfile profile,
             if (::unlink(small_file_path(dir, i).c_str()) != 0) {
                 const int e = errno;
                 (void)st.guard.cleanup_now();
-                return SliceExecution{false, 0ULL, "", "unlink failed", std::nullopt, "",
-                                      make_io_error("UNLINK_FAILED", e, "Small file unlink failed", test_id)};
+                return io_fail("UNLINK_FAILED", e, "Small file unlink failed", test_id,
+                               "unlink failed");
             }
         }
         const std::uint64_t t1 = st.now_ns();
@@ -1065,9 +1120,10 @@ CpuWorkloadOps make_small_files_op(RunProfile profile,
         if (!is_delete) {
             std::string act, exp, detail;
             const bool ok_first = verify_written_file_blocks(
-                small_file_path(dir, 0U), kRandBlockBytes, kRandBlockBytes, act, exp, detail);
+                small_file_path(dir, 0U), kRandBlockBytes, kRandBlockBytes, st.verify_buffer, act, exp, detail);
             const bool ok_last = (st.op_count <= 1U) || verify_written_file_blocks(
-                small_file_path(dir, st.op_count - 1U), kRandBlockBytes, kRandBlockBytes, act, exp, detail);
+                small_file_path(dir, st.op_count - 1U), kRandBlockBytes, kRandBlockBytes, st.verify_buffer,
+                act, exp, detail);
             for (std::uint32_t i = 0U; i < st.op_count; ++i) {
                 ::unlink(small_file_path(dir, i).c_str());
             }
@@ -1145,21 +1201,20 @@ std::optional<std::string> relative_owned_name(const std::string& temp_dir, cons
 }
 
 bool read_file_limited(const std::string& path, std::string& out, std::string& error_out) {
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+    ScopedFd fd(::open(path.c_str(), O_RDONLY));
+    if (!fd) {
         error_out = std::string("open marker failed: ") + std::strerror(errno);
         return false;
     }
     out.clear();
     char buf[512];
     while (out.size() <= 65536U) {
-        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
             error_out = std::string("read marker failed: ") + std::strerror(errno);
-            ::close(fd);
             return false;
         }
         if (n == 0) {
@@ -1167,7 +1222,7 @@ bool read_file_limited(const std::string& path, std::string& out, std::string& e
         }
         out.append(buf, static_cast<std::size_t>(n));
     }
-    ::close(fd);
+    (void)fd.close();
     if (out.size() > 65536U) {
         error_out = "ownership marker exceeds 64 KiB";
         return false;
@@ -1221,40 +1276,37 @@ bool StorageTempGuard::write_marker(std::string& error_out) {
         body.push_back('\n');
     }
     const std::string path = marker_path_for(temp_dir_);
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
+    ScopedFd fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    if (!fd) {
         error_out = std::string("Failed to write storage ownership marker: ") + std::strerror(errno);
         return false;
     }
     std::size_t done = 0U;
     while (done < body.size()) {
-        const ssize_t n = ::write(fd, body.data() + done, body.size() - done);
+        const ssize_t n = ::write(fd.get(), body.data() + done, body.size() - done);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
             const int e = errno;
-            ::close(fd);
             ::unlink(path.c_str());
             error_out = std::string("Failed to write storage ownership marker: ") + std::strerror(e);
             return false;
         }
         if (n == 0) {
-            ::close(fd);
             ::unlink(path.c_str());
             error_out = "Short write on storage ownership marker";
             return false;
         }
         done += static_cast<std::size_t>(n);
     }
-    if (::fsync(fd) != 0) {
+    if (::fsync(fd.get()) != 0) {
         const int e = errno;
-        ::close(fd);
         ::unlink(path.c_str());
         error_out = std::string("Failed to fsync storage ownership marker: ") + std::strerror(e);
         return false;
     }
-    if (::close(fd) != 0) {
+    if (fd.close() != 0) {
         ::unlink(path.c_str());
         error_out = "Failed to close storage ownership marker";
         return false;

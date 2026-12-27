@@ -1,5 +1,6 @@
 #include "test_runner.hpp"
 #include "bench/cpu_workloads.hpp"
+#include "bench/detail/persistent_worker_pool.hpp"
 #include "platform/system_probes.hpp"
 
 #include <atomic>
@@ -137,6 +138,47 @@ KB_TEST(quick_and_standard_profiles_meet_warmup_sample_floors_and_bounded_slice)
         const ValidationReport bad_val = w.validate(*prepared, corrupted);
         KB_EXPECT_TRUE(bad_val.checked);
         KB_EXPECT_FALSE(bad_val.passed);
+    }
+}
+
+KB_TEST(persistent_worker_pool_dispatches_stack_tasks_and_recovers_after_exceptions) {
+    for (const std::uint32_t thread_count : {1U, 2U, 4U}) {
+        detail::PersistentWorkerPool pool(thread_count);
+        std::string err;
+        KB_EXPECT_TRUE(pool.start(err));
+        std::vector<std::uint64_t> slots(thread_count, 0ULL);
+        for (std::uint32_t iter = 0U; iter < 500U; ++iter) {
+            const std::uint64_t stack_value = iter;
+            const bool ok = pool.dispatch([&](std::uint32_t worker) {
+                slots[worker] += stack_value + worker;
+            });
+            KB_EXPECT_TRUE(ok);
+        }
+        for (std::uint32_t worker = 0U; worker < thread_count; ++worker) {
+            const std::uint64_t expected =
+                (499ULL * 500ULL / 2ULL) + static_cast<std::uint64_t>(worker) * 500ULL;
+            KB_EXPECT_EQ(slots[worker], expected);
+        }
+
+        KB_EXPECT_FALSE(pool.dispatch([](std::uint32_t) { throw 7; }));
+        std::atomic<std::uint64_t> recovered{0ULL};
+        KB_EXPECT_TRUE(pool.dispatch([&](std::uint32_t worker) {
+            recovered.fetch_add(worker + 1U, std::memory_order_relaxed);
+        }));
+        KB_EXPECT_EQ(recovered.load(),
+                     static_cast<std::uint64_t>(thread_count) * (thread_count + 1U) / 2ULL);
+
+        std::vector<std::uint32_t> sleeping_slots(thread_count, 0U);
+        for (std::uint32_t iter = 0U; iter < 8U; ++iter) {
+            KB_EXPECT_TRUE(pool.dispatch([&](std::uint32_t worker) {
+                std::this_thread::sleep_for(std::chrono::microseconds(350));
+                ++sleeping_slots[worker];
+            }));
+        }
+        for (const std::uint32_t count : sleeping_slots) {
+            KB_EXPECT_EQ(count, 8U);
+        }
+        pool.stop();
     }
 }
 
