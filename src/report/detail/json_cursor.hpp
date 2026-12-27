@@ -4,6 +4,7 @@
 #include "platform/host_profile.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -11,12 +12,80 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 #include <vector>
 #include <deque>
 
 namespace kaibench::report::detail {
+
+inline constexpr std::uint64_t fnv1a_hash(std::string_view key) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const char ch : key) {
+        h ^= static_cast<unsigned char>(ch);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline constexpr auto json_ws_lut = [] {
+    std::array<bool, 256> lut{};
+    lut[static_cast<unsigned char>(' ')] = true;
+    lut[static_cast<unsigned char>('\t')] = true;
+    lut[static_cast<unsigned char>('\n')] = true;
+    lut[static_cast<unsigned char>('\r')] = true;
+    return lut;
+}();
+
+inline constexpr auto json_control_lut = [] {
+    std::array<bool, 256> lut{};
+    for (std::size_t i = 0; i < 0x20U; ++i) {
+        lut[i] = true;
+    }
+    return lut;
+}();
+
+// SWAR string scanner: finds the first byte in [p, end) that ends or escapes a JSON
+// string token ('"', '\\', or a control byte < 0x20), eight bytes per step. The
+// zero-byte probe can over-report on bytes >= 0x80 after a borrow, so hits are
+// confirmed scalar before use; it never misses a true match.
+inline const char* json_scan_string_special(const char* p, const char* end) noexcept {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    constexpr std::uint64_t ones = 0x0101010101010101ULL;
+    constexpr std::uint64_t highs = 0x8080808080808080ULL;
+    constexpr std::uint64_t quote_bits = 0x2222222222222222ULL;   // '"'
+    constexpr std::uint64_t slash_bits = 0x5C5C5C5C5C5C5C5CULL;   // '\\'
+    constexpr std::uint64_t top3 = 0xE0E0E0E0E0E0E0E0ULL;
+    while (p + 8 <= end) {
+        std::uint64_t x = 0;
+        std::memcpy(&x, p, 8);
+        const std::uint64_t quotes = x ^ quote_bits;
+        const std::uint64_t slashes = x ^ slash_bits;
+        const std::uint64_t ctrl = x & top3;
+        const std::uint64_t zq = (quotes - ones) & ~quotes & highs;
+        const std::uint64_t zs = (slashes - ones) & ~slashes & highs;
+        const std::uint64_t zc = (ctrl - ones) & ~ctrl & highs;
+        if ((zq | zs | zc) != 0ULL) {
+            for (std::size_t i = 0; i < 8; ++i) {
+                const unsigned char c = static_cast<unsigned char>(p[i]);
+                if (c == '"' || c == '\\' || c < 0x20U) {
+                    return p + i;
+                }
+            }
+        }
+        p += 8;
+    }
+#endif
+    while (p < end) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c == '"' || c == '\\' || c < 0x20U) {
+            return p;
+        }
+        ++p;
+    }
+    return end;
+}
 
 using namespace kaibench::bench;
 using namespace kaibench::platform;
@@ -330,8 +399,8 @@ public:
     }
 
     void skip_ws() noexcept {
-        while (pos_ < s_.size() &&
-               (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r')) {
+        const char* base = s_.data();
+        while (pos_ < s_.size() && json_ws_lut[static_cast<unsigned char>(base[pos_])]) {
             ++pos_;
         }
     }
@@ -358,31 +427,61 @@ public:
 
     // Reads an object key. Keys without escapes or control characters are returned as
     // zero-copy views into the source; escaped keys are decoded into stable storage.
+    static inline std::uint64_t load_u64_unaligned(const char* p) noexcept {
+        std::uint64_t v = 0;
+        std::memcpy(&v, p, 8);
+        return v;
+    }
+
+    // Schema keys repeat across repeated objects, so FNV-1a results are memoized by
+    // content: a parallel-multiplication fingerprint selects a direct-mapped slot and
+    // an exact string comparison guards reuse, keeping reuse semantically transparent.
+    std::uint64_t memoized_key_hash(std::string_view key) {
+        const std::size_t len = key.size();
+        std::uint64_t fp = 0;
+        if (len >= 8U) {
+            const std::uint64_t first = load_u64_unaligned(key.data());
+            const std::uint64_t last = load_u64_unaligned(key.data() + len - 8U);
+            fp = (first * 0x9E3779B97F4A7C15ULL) ^ (last * 0xC2B2AE3D27D4EB4FULL) ^
+                 (len * 0x165667B19E3779F9ULL);
+        } else {
+            std::uint64_t packed = 0;
+            for (std::size_t i = 0; i < len; ++i) {
+                packed |= static_cast<std::uint64_t>(static_cast<unsigned char>(key[i])) << (i * 8U);
+            }
+            fp = (packed * 0x9E3779B97F4A7C15ULL) ^ (len * 0x165667B19E3779F9ULL);
+        }
+        const std::size_t slot =
+            static_cast<std::size_t>(fp ^ (fp >> 32U)) & (kKeyMemoSize - 1U);
+        KeyMemoSlot& sl = key_memo_[slot];
+        if (sl.fp == fp && sl.key.size() == len && sl.key.data() != nullptr && sl.key == key) {
+            return sl.fnv;
+        }
+        const std::uint64_t h = fnv1a_hash(key);
+        sl.key = key;
+        sl.fp = fp;
+        sl.fnv = h;
+        return h;
+    }
+
     bool read_key(std::string_view& key) {
         if (pos_ >= s_.size() || s_[pos_] != '"') {
             return fail("Expected '\"'");
         }
-        const std::size_t scan = pos_ + 1;
+        ++pos_;
         const char* base = s_.data();
-        const std::size_t remaining = s_.size() - scan;
-        const void* quote = remaining > 0 ? __builtin_memchr(base + scan, '"', remaining) : nullptr;
-        if (quote != nullptr) {
-            const std::size_t end = static_cast<const char*>(quote) - base;
-            bool simple = true;
-            for (std::size_t j = scan; j < end; ++j) {
-                const char cj = base[j];
-                if (cj == '\\' || static_cast<unsigned char>(cj) < 0x20U) {
-                    simple = false;
-                    break;
-                }
-            }
-            if (simple) {
-                key = s_.substr(scan, end - scan);
-                pos_ = end + 1;
-                return true;
-            }
+        const std::size_t start = pos_;
+        const char* stop = json_scan_string_special(base + pos_, base + s_.size());
+        if (stop != base + s_.size() && *stop == '"') {
+            key = std::string_view(base + start, static_cast<std::size_t>(stop - base) - start);
+            pos_ = static_cast<std::size_t>(stop - base) + 1U;
+            pending_key_hash_ = memoized_key_hash(key);
+            key_hash_pending_ = true;
+            return true;
         }
         key_buf_.clear();
+        pos_ = start - 1U;
+        key_hash_pending_ = false;
         if (!read_string(key_buf_)) {
             return false;
         }
@@ -398,12 +497,10 @@ public:
         ++pos_;
         out.clear();
         while (pos_ < s_.size()) {
-            const std::size_t chunk_start = pos_;
-            while (pos_ < s_.size() && s_[pos_] != '"' && s_[pos_] != '\\' &&
-                   static_cast<unsigned char>(s_[pos_]) >= 0x20U) {
-                ++pos_;
-            }
-            out.append(s_.substr(chunk_start, pos_ - chunk_start));
+            const char* base = s_.data();
+            const char* hit = json_scan_string_special(base + pos_, base + s_.size());
+            out.append(base + pos_, static_cast<std::size_t>(hit - base) - pos_);
+            pos_ = static_cast<std::size_t>(hit - base);
             if (pos_ >= s_.size()) {
                 break;
             }
@@ -589,6 +686,11 @@ public:
         return fail(std::string("Unexpected character in JSON: ") + (pos_ < s_.size() ? s_[pos_] : '?'));
     }
 
+    // Hash of the key most recently yielded by next_key(); used for schema dispatch.
+    [[nodiscard]] std::uint64_t last_key_hash() const noexcept {
+        return last_key_hash_;
+    }
+
     // Object iteration: begin_object() consumes '{'; next_key() yields each
     // decoded key with the cursor positioned at its value, returning false
     // after '}'. Duplicate keys are rejected here.
@@ -600,7 +702,7 @@ public:
             return fail("JSON exceeds the nesting limit");
         }
         ++depth_;
-        keys_size_stack_.push_back(seen_keys_.size());
+        object_frames_.emplace_back(seen_keys_.size());
         empty_check_ = true;
         return true;
     }
@@ -631,15 +733,12 @@ public:
         if (!consume(':')) {
             return fail("Expected ':' after object key");
         }
-        const std::size_t frame_start = keys_size_stack_.back();
-        const std::uint64_t h = hash_key(key);
-        for (std::size_t i = frame_start; i < seen_keys_.size(); ++i) {
-            if (seen_hashes_[i] == h && seen_keys_[i] == key) {
-                return fail("Duplicate key in JSON object");
-            }
+        const std::uint64_t h = key_hash_pending_ ? pending_key_hash_ : hash_key(key);
+        last_key_hash_ = h;
+        key_hash_pending_ = false;
+        if (key_seen_or_insert(key, h)) {
+            return fail("Duplicate key in JSON object");
         }
-        seen_keys_.push_back(key);
-        seen_hashes_.push_back(h);
         return true;
     }
 
@@ -688,51 +787,53 @@ public:
         }
         ++pos_;
         while (pos_ < s_.size()) {
+            const char* base = s_.data();
+            const char* hit = json_scan_string_special(base + pos_, base + s_.size());
+            pos_ = static_cast<std::size_t>(hit - base);
+            if (pos_ >= s_.size()) {
+                break;
+            }
             const char ch = s_[pos_];
             if (ch == '"') {
                 ++pos_;
                 return true;
             }
-            if (ch == '\\') {
-                ++pos_;
-                if (pos_ >= s_.size()) {
-                    return fail("Unterminated escape");
-                }
-                const char esc = s_[pos_++];
-                switch (esc) {
-                    case '"':
-                    case '\\':
-                    case '/':
-                    case 'b':
-                    case 'f':
-                    case 'n':
-                    case 'r':
-                    case 't':
-                        break;
-                    case 'u': {
-                        auto code = parse_hex_quad();
-                        if (code && *code >= 0xD800U && *code <= 0xDBFFU &&
-                            s_.substr(pos_, 2) == "\\u") {
-                            pos_ += 2;
-                            const auto low = parse_hex_quad();
-                            if (low && *low >= 0xDC00U && *low <= 0xDFFFU) {
-                                *code = 0x10000U + ((*code - 0xD800U) << 10U) + (*low - 0xDC00U);
-                            }
-                        }
-                        if (!code || (*code >= 0xD800U && *code <= 0xDFFFU)) {
-                            return fail("Invalid JSON Unicode escape");
-                        }
-                        break;
-                    }
-                    default:
-                        return fail("Unknown escape sequence");
-                }
-                continue;
-            }
-            if (static_cast<unsigned char>(ch) < 0x20U) {
+            if (ch != '\\') {
                 return fail("Unescaped control character in JSON string");
             }
             ++pos_;
+            if (pos_ >= s_.size()) {
+                return fail("Unterminated escape");
+            }
+            const char esc = s_[pos_++];
+            switch (esc) {
+                case '"':
+                case '\\':
+                case '/':
+                case 'b':
+                case 'f':
+                case 'n':
+                case 'r':
+                case 't':
+                    break;
+                case 'u': {
+                    auto code = parse_hex_quad();
+                    if (code && *code >= 0xD800U && *code <= 0xDBFFU &&
+                        s_.substr(pos_, 2) == "\\u") {
+                        pos_ += 2;
+                        const auto low = parse_hex_quad();
+                        if (low && *low >= 0xDC00U && *low <= 0xDFFFU) {
+                            *code = 0x10000U + ((*code - 0xD800U) << 10U) + (*low - 0xDC00U);
+                        }
+                    }
+                    if (!code || (*code >= 0xD800U && *code <= 0xDFFFU)) {
+                        return fail("Invalid JSON Unicode escape");
+                    }
+                    break;
+                }
+                default:
+                    return fail("Unknown escape sequence");
+            }
         }
         return fail("Unterminated string");
     }
@@ -795,10 +896,10 @@ private:
 
     void end_container() noexcept {
         --depth_;
-        if (!keys_size_stack_.empty()) {
-            seen_keys_.resize(keys_size_stack_.back());
-            seen_hashes_.resize(keys_size_stack_.back());
-            keys_size_stack_.pop_back();
+        if (!object_frames_.empty()) {
+            const std::size_t frame_start = object_frames_.back().start;
+            seen_keys_.resize(frame_start);
+            object_frames_.pop_back();
         }
         empty_check_ = false;
     }
@@ -810,12 +911,94 @@ private:
     }
 
     [[nodiscard]] static std::uint64_t hash_key(std::string_view key) noexcept {
-        std::uint64_t h = 14695981039346656037ULL;
-        for (const char ch : key) {
-            h ^= static_cast<unsigned char>(ch);
-            h *= 1099511628211ULL;
+        return fnv1a_hash(key);
+    }
+
+    struct ObjectKeyFrame {
+        explicit ObjectKeyFrame(std::size_t frame_start) : start(frame_start) {}
+
+        std::size_t start{0};
+        std::size_t count{0};
+        bool use_table{false};
+        std::uint64_t bloom{0};
+        std::array<std::uint32_t, 64> slots;
+    };
+
+    static constexpr std::uint32_t kEmptyKeySlot = 0xFFFFFFFFU;
+    static constexpr std::size_t kKeyTableLinearMax = 8U;
+    static constexpr std::size_t kKeyTableLoadMax = 44U;
+
+    struct SeenKey {
+        std::uint64_t hash;
+        std::string_view key;
+    };
+
+    void insert_key_slot(ObjectKeyFrame& frame, std::size_t index) {
+        constexpr std::size_t mask = 63U;
+        std::size_t slot = static_cast<std::size_t>(seen_keys_[index].hash) & mask;
+        while (frame.slots[slot] != kEmptyKeySlot) {
+            slot = (slot + 1U) & mask;
         }
-        return h;
+        frame.slots[slot] = static_cast<std::uint32_t>(index - frame.start);
+    }
+
+    bool key_seen_linear(const ObjectKeyFrame& frame, std::string_view key, std::uint64_t h) const {
+        for (std::size_t i = frame.start; i < frame.start + frame.count; ++i) {
+            if (seen_keys_[i].hash == h && seen_keys_[i].key == key) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Per-frame bloom filter short-circuits duplicate detection: a clear bit proves
+    // absence without scanning, while a set bit falls through to the exact check.
+    bool key_seen_or_insert(std::string_view key, std::uint64_t h) {
+        ObjectKeyFrame& frame = object_frames_.back();
+        const std::uint64_t bit = 1ULL << ((h >> 26U) & 63U);
+        const bool bloom_hit = (frame.bloom & bit) != 0ULL;
+        frame.bloom |= bit;
+        if (!frame.use_table) {
+            if (bloom_hit && key_seen_linear(frame, key, h)) {
+                return true;
+            }
+            if (frame.count < kKeyTableLinearMax) {
+                seen_keys_.push_back(SeenKey{h, key});
+                ++frame.count;
+                return false;
+            }
+            frame.slots.fill(kEmptyKeySlot);
+            for (std::size_t i = frame.start; i < frame.start + frame.count; ++i) {
+                insert_key_slot(frame, i);
+            }
+            frame.use_table = true;
+        }
+        if (frame.count >= kKeyTableLoadMax) {
+            if (bloom_hit && key_seen_linear(frame, key, h)) {
+                return true;
+            }
+            seen_keys_.push_back(SeenKey{h, key});
+            ++frame.count;
+            return false;
+        }
+        constexpr std::size_t mask = 63U;
+        std::size_t slot = static_cast<std::size_t>(h) & mask;
+        while (true) {
+            const std::uint32_t slot_index = frame.slots[slot];
+            if (slot_index == kEmptyKeySlot) {
+                break;
+            }
+            const std::size_t existing = frame.start + slot_index;
+            if (seen_keys_[existing].hash == h && seen_keys_[existing].key == key) {
+                return true;
+            }
+            slot = (slot + 1U) & mask;
+        }
+        const std::size_t index = seen_keys_.size();
+        seen_keys_.push_back(SeenKey{h, key});
+        frame.slots[slot] = static_cast<std::uint32_t>(index - frame.start);
+        ++frame.count;
+        return false;
     }
 
     std::optional<unsigned> parse_hex_quad() {
@@ -838,12 +1021,22 @@ private:
     std::string err_{};
     std::string key_buf_{};
     std::string scratch_{};
-    std::vector<std::string_view> seen_keys_{};
-    std::vector<std::uint64_t> seen_hashes_{};
+    struct KeyMemoSlot {
+        std::string_view key{};
+        std::uint64_t fp{0};
+        std::uint64_t fnv{0};
+    };
+    static constexpr std::size_t kKeyMemoSize = 128U;
+
+    std::vector<SeenKey> seen_keys_{};
     std::deque<std::string> escaped_keys_{};
-    std::vector<std::size_t> keys_size_stack_{};
+    std::vector<ObjectKeyFrame> object_frames_{};
+    std::array<KeyMemoSlot, 128U> key_memo_{};
     std::vector<bool> array_stack_{};
     bool empty_check_{false};
+    std::uint64_t last_key_hash_{0};
+    std::uint64_t pending_key_hash_{0};
+    bool key_hash_pending_{false};
 };
 
 }  // namespace kaibench::report::detail

@@ -3,10 +3,12 @@
 #include "i18n/strings.hpp"
 #include "platform/host_profile.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
-#include <map>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace kaibench::report {
@@ -19,20 +21,25 @@ using i18n::Str;
 using i18n::tr;
 using i18n::tr_fmt;
 
-// Reusable append buffer for multi-part comparison keys and labels: chained
+// Reusable append buffers for multi-part comparison keys and labels: chained
 // operator+ allocates one temporary per concatenation, while this builder
-// amortizes to a single allocation for the produced key.
+// amortizes concatenations into scratch storage. The ring must stay larger
+// than the maximum number of join results live at once: region() holds two
+// across space(), each add() builds two more, and row() prepends one.
 class KeyScratch {
 public:
     template <typename... Parts>
-    std::string join(const Parts&... parts) {
-        buf_.clear();
-        (buf_.append(parts), ...);
-        return buf_;
+    std::string_view join(const Parts&... parts) {
+        std::string& buf = bufs_[next_];
+        next_ = (next_ + 1U) % bufs_.size();
+        buf.clear();
+        (buf.append(parts), ...);
+        return buf;
     }
 
 private:
-    std::string buf_;
+    std::array<std::string, 8> bufs_{};
+    std::size_t next_{0};
 };
 
 std::string format_signed_2(double v) {
@@ -482,11 +489,13 @@ void append_host_profile_items(const BenchmarkReport& report_a,
 
     const auto& a = *report_a.host_profile;
     const auto& b = *report_b.host_profile;
-    const auto row = [&](std::string id, std::string name, std::string unit,
+    KeyScratch keys;
+    const auto row = [&](std::string_view id, std::string name, std::string unit,
                          std::string left, std::string right, std::string status_a,
                          std::string status_b, std::string reason = {}, std::string note = {}) {
         SubtestComparison item{};
-        item.test_id = KeyScratch().join("host_profile.", id);
+        const std::string_view prefixed = keys.join("host_profile.", id);
+        item.test_id.assign(prefixed);
         item.display_name = std::move(name);
         item.suite = "host_profile";
         item.unit = std::move(unit);
@@ -549,8 +558,7 @@ void append_host_profile_items(const BenchmarkReport& report_a,
                                 known_capability_status(left) && known_capability_status(right)
                                     ? "" : "unknown probe"));
     };
-    KeyScratch keys;
-    const auto measure = [&](std::string id, std::string name, const char* unit,
+    const auto measure = [&](std::string_view id, std::string_view name, const char* unit,
                              auto left, auto right, std::string status_a, std::string status_b,
                              std::string reason = {}, std::string note = {}) {
         if (reason.empty() && (!left || !right)) {
@@ -566,7 +574,7 @@ void append_host_profile_items(const BenchmarkReport& report_a,
             const auto added = static_cast<std::uint64_t>(*right & ~*left);
             note = "-" + format_hex64(removed) + " +" + format_hex64(added);
         }
-        auto item = row(std::move(id), std::move(name), unit, display(left), display(right),
+        auto item = row(id, std::string(name), unit, display(left), display(right),
                         std::move(status_a), std::move(status_b), std::move(reason), std::move(note));
         if (!bitset) {
             if (left) item.value_a = static_cast<double>(*left);
@@ -574,13 +582,13 @@ void append_host_profile_items(const BenchmarkReport& report_a,
         }
         push_host_item(cmp, std::move(item));
     };
-    const auto probe = [&](std::string id, std::string name, const char* unit, const auto& left, const auto& right) {
-        measure(std::move(id), std::move(name), unit, left.ok() ? left.value : std::nullopt,
+    const auto probe = [&](std::string_view id, std::string_view name, const char* unit, const auto& left, const auto& right) {
+        measure(id, name, unit, left.ok() ? left.value : std::nullopt,
                 right.ok() ? right.value : std::nullopt, probe_state(left.status), probe_state(right.status));
     };
-    const auto derived = [&](std::string id, std::string name, const char* unit, auto left, auto right,
+    const auto derived = [&](std::string_view id, std::string_view name, const char* unit, auto left, auto right,
                              ProbeStatus status_a, ProbeStatus status_b) {
-        measure(std::move(id), std::move(name), unit, left, right,
+        measure(id, name, unit, left, right,
                 left ? "ok" : probe_state(status_a), right ? "ok" : probe_state(status_b));
     };
 
@@ -644,7 +652,7 @@ void append_host_profile_items(const BenchmarkReport& report_a,
         add_probe("kernel_resource_limit", tr(Str::HostRowKernelLimit), "bytes", &HostSnapshot::kernel_resource_limit);
         add_probe("kernel_resource_used", tr(Str::HostRowKernelUsed), "bytes", &HostSnapshot::kernel_resource_used);
 
-        const auto add_limit = [&](std::string id, std::string name, const char* unit,
+        const auto add_limit = [&](std::string_view id, std::string_view name, const char* unit,
                                    const HostKernelLimit& lhs, const HostKernelLimit& rhs) {
             probe(keys.join(prefix, id, "_limit"), keys.join(label, name, " · ", tr(Str::HostCmpLimit)), unit, lhs.limit, rhs.limit);
             probe(keys.join(prefix, id, "_current"), keys.join(label, name, " · ", tr(Str::HostCmpCurrent)), unit, lhs.current, rhs.current);
@@ -655,9 +663,9 @@ void append_host_profile_items(const BenchmarkReport& report_a,
         add_limit("session", tr(Str::HostCmpSessions), "count", left.session_limit, right.session_limit);
         add_limit("memory", tr(Str::PageMemory), "bytes", left.memory_limit, right.memory_limit);
 
-        const auto space = [&](const auto& lhs, const auto& rhs, std::string id, std::string name,
+        const auto space = [&](const auto& lhs, const auto& rhs, std::string_view id, std::string_view name,
                                std::string largest, std::string aligned, bool known_parameters = true) {
-            const auto add = [&](std::string key, std::string title, const char* unit,
+            const auto add = [&](std::string_view key, std::string_view title, const char* unit,
                                  auto lv, auto rv, bool compare_alignment = false) {
                 const auto status = [](const auto& value) {
                     return value.status == ProbeStatus::Ok && !value.probe_complete
@@ -678,25 +686,25 @@ void append_host_profile_items(const BenchmarkReport& report_a,
                 measure(keys.join(prefix, key), keys.join(label, title), unit, ls == "ok" ? lv : std::nullopt,
                         rs == "ok" ? rv : std::nullopt, ls, rs, std::move(reason));
             };
-            add(id + "_mapped", name + " · " + tr(Str::HostRowMapped), "bytes", lhs.mapped_bytes, rhs.mapped_bytes);
-            add(id + "_unmapped", name + " · " + tr(Str::HostRowUnmappedTotal), "bytes", lhs.unmapped_bytes, rhs.unmapped_bytes);
-            add(std::move(largest), name + " · " + tr(Str::HostRowUnmapped), "bytes",
+            add(keys.join(id, "_mapped"), keys.join(name, " · ", tr(Str::HostRowMapped)), "bytes", lhs.mapped_bytes, rhs.mapped_bytes);
+            add(keys.join(id, "_unmapped"), keys.join(name, " · ", tr(Str::HostRowUnmappedTotal)), "bytes", lhs.unmapped_bytes, rhs.unmapped_bytes);
+            add(std::string_view(largest), keys.join(name, " · ", tr(Str::HostRowUnmapped)), "bytes",
                 lhs.largest_contiguous_unmapped_bytes, rhs.largest_contiguous_unmapped_bytes);
-            add(std::move(aligned), name + " · " + tr(Str::HostRowAligned), "bytes",
+            add(std::string_view(aligned), keys.join(name, " · ", tr(Str::HostRowAligned)), "bytes",
                 lhs.aligned_free_span_bytes, rhs.aligned_free_span_bytes, true);
-            add(id + "_free_spans", name + " · " + tr(Str::HostCmpFreeSpans), "count", lhs.unmapped_span_count, rhs.unmapped_span_count);
+            add(keys.join(id, "_free_spans"), keys.join(name, " · ", tr(Str::HostCmpFreeSpans)), "count", lhs.unmapped_span_count, rhs.unmapped_span_count);
         };
         const auto& la = left.address_space;
         const auto& ra = right.address_space;
         derived(keys.join(prefix, "process_total"), keys.join(label, tr(Str::HostRegionProcess), " · ", tr(Str::HostRowSize)), "bytes",
                 complete_space_value(la, la.total_bytes), complete_space_value(ra, ra.total_bytes),
                 la.status, ra.status);
-        space(la, ra, "process", tr(Str::HostRegionProcess), "largest_unmapped", "aligned_free");
-        const auto region = [&](std::string id, std::string name, const HostVirtualRegion& lhs,
+        space(la, ra, "process", tr(Str::HostRegionProcess), std::string("largest_unmapped"), std::string("aligned_free"));
+        const auto region = [&](std::string_view id, std::string_view name, const HostVirtualRegion& lhs,
                                 const HostVirtualRegion& rhs) {
             measure(keys.join(prefix, id, "_size"), keys.join(label, name, " · ", tr(Str::HostRowSize)), "bytes", lhs.size, rhs.size,
                     probe_state(lhs.status), probe_state(rhs.status));
-            space(lhs, rhs, id, name, id + "_largest", id + "_aligned",
+            space(lhs, rhs, id, name, std::string(keys.join(id, "_largest")), std::string(keys.join(id, "_aligned")),
                   lhs.alignment_parameters_known && rhs.alignment_parameters_known);
         };
         region("stack", tr(Str::HostRegionStack), left.stack, right.stack);
@@ -792,16 +800,18 @@ ReportComparison compare_reports(const BenchmarkReport& report_a,
     cmp.publishes_category_score = false;
     cmp.context = build_context_summary(report_a, report_b);
 
-    std::map<std::string, const WorkloadResult*> map_b;
+    std::unordered_map<std::string_view, const WorkloadResult*> map_b;
+    map_b.reserve(report_b.results.size() * 2U + 1U);
     std::vector<const WorkloadResult*> ordered_b_only;
     for (const auto& rb : report_b.results) {
-        map_b.emplace(rb.test_id, &rb);
+        map_b.emplace(std::string_view(rb.test_id), &rb);
     }
 
-    std::map<std::string, bool> seen_in_a;
+    std::unordered_set<std::string_view> seen_in_a;
+    seen_in_a.reserve(report_a.results.size() * 2U + 1U);
     for (const auto& ra : report_a.results) {
-        seen_in_a[ra.test_id] = true;
-        const auto it = map_b.find(ra.test_id);
+        seen_in_a.insert(std::string_view(ra.test_id));
+        const auto it = map_b.find(std::string_view(ra.test_id));
         if (it == map_b.end()) {
             SubtestComparison item{};
             item.test_id = ra.test_id;
@@ -905,7 +915,7 @@ ReportComparison compare_reports(const BenchmarkReport& report_a,
     }
 
     for (const auto& rb : report_b.results) {
-        if (seen_in_a.find(rb.test_id) == seen_in_a.end()) {
+        if (seen_in_a.find(std::string_view(rb.test_id)) == seen_in_a.end()) {
             SubtestComparison item{};
             item.test_id = rb.test_id;
             item.display_name = rb.display_name.empty() ? rb.test_id : rb.display_name;
