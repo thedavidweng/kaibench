@@ -10,6 +10,10 @@ AddressSpaceMeasurement measure_address_space(const MemoryQueryFn& query, Addres
     prepare_region(regions[1], config.alias);
     prepare_region(regions[2], config.heap);
     prepare_region(regions[3], config.aslr);
+    bool any_region_active = false;
+    for (const RegionWalk& region : regions) {
+        any_region_active = any_region_active || region.end_ok;
+    }
 
     const auto finish_regions = [&](bool walk_failed, std::uint32_t fail_rc, std::uint64_t cursor,
                                     bool query_missing) {
@@ -73,10 +77,12 @@ AddressSpaceMeasurement measure_address_space(const MemoryQueryFn& query, Addres
             failed = true;
             break;
         }
-        for (RegionWalk& region : regions) {
-            clip_piece(region, unmapped, cursor, piece_end, alignment, margin);
-            if (region.agg.overflow) {
-                failed = true;
+        if (any_region_active) {
+            for (RegionWalk& region : regions) {
+                clip_piece(region, unmapped, cursor, piece_end, alignment, margin);
+                if (region.agg.overflow) {
+                    failed = true;
+                }
             }
         }
         saw_span = true;

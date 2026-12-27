@@ -18,36 +18,6 @@ using namespace kaibench::gpu;
 
 #include "gpu/detail/gpu_validation.inc"
 
-template <typename ExecT>
-void assign_optional_gfx_slice_fields(ExecT& exec,
-                                      const std::optional<std::uint64_t>& cpu_rec_med,
-                                      const std::optional<std::uint64_t>& cpu_qsub_med,
-                                      std::uint32_t msaa) {
-    if constexpr (requires(ExecT e) { e.cpu_record_ns; }) {
-        exec.cpu_record_ns = cpu_rec_med;
-    }
-    if constexpr (requires(ExecT e) { e.cpu_queue_submit_ns; }) {
-        exec.cpu_queue_submit_ns = cpu_qsub_med;
-    }
-    if constexpr (requires(ExecT e) { e.sample_count_msaa; }) {
-        exec.sample_count_msaa = msaa;
-    }
-}
-
-template <typename MetaT>
-void assign_optional_fps_basis(MetaT& meta, const char* basis) {
-    if constexpr (requires(MetaT m) { m.fps_basis; }) {
-        meta.fps_basis = basis;
-    }
-}
-
-template <typename MetaT>
-void append_optional_fps_basis(std::string& key, const MetaT& meta) {
-    if constexpr (requires(MetaT m) { m.fps_basis; }) {
-        key += "|" + meta.fps_basis;
-    }
-}
-
 StructuredError to_structured_error(const VulkanErrorRecord& vk_err, const std::string& fallback_ctx) {
     return StructuredError{
         vk_err.domain.empty() ? "vulkan" : vk_err.domain,
@@ -83,14 +53,25 @@ std::string format_gfx_digest(std::string_view vert_sha256,
 }
 
 std::string fnv1a_64_hex(const std::uint8_t* data, std::size_t len) {
-    std::uint64_t h = 14695981039346656037ULL;
-    for (std::size_t i = 0U; i < len; ++i) {
-        h ^= static_cast<std::uint64_t>(data[i]);
-        h *= 1099511628211ULL;
+    constexpr std::uint64_t kOffset = 14695981039346656037ULL;
+    constexpr std::uint64_t kPrime = 1099511628211ULL;
+    std::uint64_t h = kOffset;
+    std::size_t i = 0U;
+    for (; i + 4U <= len; i += 4U) {
+        h = (h ^ static_cast<std::uint64_t>(data[i])) * kPrime;
+        h = (h ^ static_cast<std::uint64_t>(data[i + 1U])) * kPrime;
+        h = (h ^ static_cast<std::uint64_t>(data[i + 2U])) * kPrime;
+        h = (h ^ static_cast<std::uint64_t>(data[i + 3U])) * kPrime;
     }
-    char buf[20];
-    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
-    return std::string(buf);
+    for (; i < len; ++i) {
+        h = (h ^ static_cast<std::uint64_t>(data[i])) * kPrime;
+    }
+    constexpr char kHex[] = "0123456789abcdef";
+    char buf[16];
+    for (std::uint32_t nibble = 0U; nibble < 16U; ++nibble) {
+        buf[nibble] = kHex[(h >> ((15U - nibble) * 4U)) & 0xFU];
+    }
+    return std::string(buf, sizeof(buf));
 }
 
 std::uint8_t float_to_unorm8(float v) noexcept {
@@ -110,13 +91,26 @@ struct GfxProbePoint {
     std::uint32_t y{0};
 };
 
-std::vector<GfxProbePoint> build_gfx_probe_points(GpuGraphicsWorkloadKind kind,
-                                                  std::uint32_t w,
-                                                  std::uint32_t h,
-                                                  std::uint32_t batch_count) {
-    std::vector<GfxProbePoint> pts;
+struct GfxProbePointList {
+    std::array<GfxProbePoint, 32U> points{};
+    std::size_t count{0U};
+
+    void push_back(GfxProbePoint point) noexcept {
+        points[count++] = point;
+    }
+
+    const GfxProbePoint* begin() const noexcept { return points.data(); }
+    const GfxProbePoint* end() const noexcept { return points.data() + count; }
+};
+
+GfxProbePointList build_gfx_probe_points(GpuGraphicsWorkloadKind kind,
+                                         std::uint32_t w,
+                                         std::uint32_t h,
+                                         std::uint32_t batch_count) {
+    GfxProbePointList pts;
     if (w < 6U || h < 6U) {
-        return {{0U, 0U}};
+        pts.push_back({0U, 0U});
+        return pts;
     }
     // Exterior/corner background pixels + 4x4 interior grid across the full frame
     pts.push_back({2U, 2U});
@@ -182,6 +176,8 @@ std::vector<GfxProbePoint> build_gfx_probe_points(GpuGraphicsWorkloadKind kind,
 struct GfxPreparedState : PreparedWorkload {
     std::shared_ptr<IGpuGraphicsBackend> backend{};
     GpuGraphicsParams params{};
+    GfxProbePointList probe_points{};
+    std::array<std::array<std::uint8_t, 4U>, 32U> probe_expected_rgba{};
     std::vector<std::uint8_t> last_rgba_bytes{};
     std::string expected_summary{};
     std::uint64_t work_count{0};
@@ -318,7 +314,9 @@ SliceExecution run_gpu_graphics_slice(PreparedWorkload& base,
     exec.frame_durations_ns = gres.frame_gpu_ns;
     exec.color_format = gres.color_format;
     exec.depth_format = gres.depth_format;
-    assign_optional_gfx_slice_fields(exec, cpu_rec_med, cpu_qsub_med, gres.sample_count_msaa);
+    exec.cpu_record_ns = cpu_rec_med;
+    exec.cpu_queue_submit_ns = cpu_qsub_med;
+    exec.sample_count_msaa = gres.sample_count_msaa;
     return exec;
 }
 
@@ -336,9 +334,6 @@ ValidationReport validate_graphics_output(const GfxPreparedState& st) {
         };
     }
 
-    const std::string actual_fnv = fnv1a_64_hex(st.last_rgba_bytes.data(), expected_bytes);
-    const auto probes = build_gfx_probe_points(st.params.kind, w, h, st.params.batch_count);
-
     std::uint32_t max_channel_diff = 0U;
     std::uint8_t worst_exp[4]{};
     std::uint8_t worst_act[4]{};
@@ -346,52 +341,64 @@ ValidationReport validate_graphics_output(const GfxPreparedState& st) {
     std::uint32_t worst_y = 0U;
     bool non_trivial = false;
     const std::uint8_t* first_px = st.last_rgba_bytes.data();
+    std::uint32_t first_word = 0U;
+    std::memcpy(&first_word, first_px, sizeof(first_word));
 
-    for (const auto& pt : probes) {
-        std::uint8_t exp_rgba[4]{};
-        reference_graphics_pixel(st.params.kind, w, h, st.params.batch_count, pt.x, pt.y, exp_rgba);
+    for (std::size_t probe_idx = 0U; probe_idx < st.probe_points.count; ++probe_idx) {
+        const auto& pt = st.probe_points.points[probe_idx];
+        const auto& exp_rgba = st.probe_expected_rgba[probe_idx];
         const std::size_t off =
             (static_cast<std::size_t>(pt.y) * static_cast<std::size_t>(w) + pt.x) * 4U;
         const std::uint8_t* act_rgba = &st.last_rgba_bytes[off];
 
-        if (act_rgba[0] != first_px[0] || act_rgba[1] != first_px[1] ||
-            act_rgba[2] != first_px[2] || act_rgba[3] != first_px[3]) {
+        std::uint32_t act_word = 0U;
+        std::memcpy(&act_word, act_rgba, sizeof(act_word));
+        if (act_word != first_word) {
             non_trivial = true;
         }
+        std::uint32_t point_diff = 0U;
         for (int c = 0; c < 4; ++c) {
             const std::uint32_t d = (act_rgba[c] > exp_rgba[c])
                                         ? (act_rgba[c] - exp_rgba[c])
                                         : (exp_rgba[c] - act_rgba[c]);
-            if (d > max_channel_diff) {
-                max_channel_diff = d;
-                std::memcpy(worst_exp, exp_rgba, 4U);
-                std::memcpy(worst_act, act_rgba, 4U);
-                worst_x = pt.x;
-                worst_y = pt.y;
-            }
+            point_diff = std::max(point_diff, d);
+        }
+        if (point_diff > max_channel_diff) {
+            max_channel_diff = point_diff;
+            std::memcpy(worst_exp, exp_rgba.data(), 4U);
+            std::memcpy(worst_act, act_rgba, 4U);
+            worst_x = pt.x;
+            worst_y = pt.y;
         }
     }
 
     constexpr std::uint32_t kTolerance = 8U;
     const bool ok = non_trivial && (max_channel_diff <= kTolerance);
+    const std::string actual_fnv =
+        ok ? std::string{} : fnv1a_64_hex(st.last_rgba_bytes.data(), expected_bytes);
 
     char exp_buf[32];
-    char act_buf[32];
+    char act_channels[32];
     std::snprintf(exp_buf, sizeof(exp_buf), "%u,%u,%u,%u",
                   worst_exp[0], worst_exp[1], worst_exp[2], worst_exp[3]);
-    std::snprintf(act_buf, sizeof(act_buf), "%u,%u,%u,%u#%s",
-                  worst_act[0], worst_act[1], worst_act[2], worst_act[3], actual_fnv.substr(0, 8).c_str());
+    std::snprintf(act_channels, sizeof(act_channels), "%u,%u,%u,%u",
+                  worst_act[0], worst_act[1], worst_act[2], worst_act[3]);
+    std::string act_buf(act_channels);
+    if (!ok) {
+        act_buf += "#" + actual_fnv.substr(0, 8);
+    }
 
     std::string detail;
     if (!non_trivial) {
         detail = "Offscreen readback is uniform/blank (possible unexecuted render pass)";
     } else if (!ok) {
         detail = "Pixel mismatch at (" + std::to_string(worst_x) + "," + std::to_string(worst_y) +
-                 ") max_diff=" + std::to_string(max_channel_diff);
+                 ") max_diff=" + std::to_string(max_channel_diff) +
+                 ", fnv1a=" + actual_fnv.substr(0, 12);
     } else {
         detail = "Offscreen " + std::to_string(w) + "x" + std::to_string(h) +
                  " readback verified (max_diff=" + std::to_string(max_channel_diff) +
-                 ", fnv1a=" + actual_fnv.substr(0, 12) + ")";
+                 ", probes=" + std::to_string(st.probe_points.count) + ")";
     }
 
     return ValidationReport{true, ok, exp_buf, act_buf, detail};
@@ -532,10 +539,9 @@ CpuWorkloadOps make_graphics_workload(GpuGraphicsWorkloadKind kind,
     meta.presentation_mode = "offscreen_only";
     meta.vertex_shader_sha256 = std::string(vert_sha);
     meta.fragment_shader_sha256 = std::string(frag_sha);
-    assign_optional_fps_basis(
-        meta,
+    meta.fps_basis =
         (kind == GpuGraphicsWorkloadKind::DrawSubmission) ? "not_applicable"
-                                                          : "offscreen_gpu_execution");
+                                                          : "offscreen_gpu_execution";
 
     CpuWorkloadOps op{};
     op.spec = WorkloadSpec{
@@ -595,6 +601,12 @@ CpuWorkloadOps make_graphics_workload(GpuGraphicsWorkloadKind kind,
             required_bytes,
             500'000'000ULL,
         };
+        st->probe_points = build_gfx_probe_points(kind, width, height, batch_count);
+        for (std::size_t probe_idx = 0U; probe_idx < st->probe_points.count; ++probe_idx) {
+            const auto& pt = st->probe_points.points[probe_idx];
+            reference_graphics_pixel(
+                kind, width, height, batch_count, pt.x, pt.y, st->probe_expected_rgba[probe_idx].data());
+        }
         const auto& caps = backend->capabilities();
         if (!caps.available) {
             st->unavailable = true;
@@ -735,6 +747,83 @@ SliceExecution run_gpu_dispatch_slice(PreparedWorkload& base,
     };
 }
 
+using ComputeInputFillFn = std::function<void(std::vector<std::uint8_t>&)>;
+using ComputeAvailabilityFn = std::function<std::optional<StructuredError>(
+    const VulkanCapabilityReport&, const std::string& test_id)>;
+
+void attach_compute_execution(CpuWorkloadOps& op,
+                              std::shared_ptr<IGpuComputeBackend> backend,
+                              GpuKernelKind kernel,
+                              const std::uint32_t* spirv_words,
+                              std::size_t spirv_word_count,
+                              std::string_view spirv_sha256,
+                              std::uint32_t element_count,
+                              std::uint32_t iterations,
+                              float scale,
+                              float bias,
+                              std::uint32_t passes,
+                              std::size_t input_bytes,
+                              ComputeInputFillFn fill_input,
+                              ComputeAvailabilityFn availability_error = {}) {
+    GpuDispatchParams dispatch{
+        kernel,
+        op.spec.test_id,
+        spirv_words,
+        spirv_word_count,
+        std::string(spirv_sha256),
+        64U,
+        element_count,
+        iterations,
+        scale,
+        bias,
+        passes,
+        500'000'000ULL,
+        op.spec.required_bytes,
+    };
+
+    op.prepare = [backend,
+                  spec = op.spec,
+                  dispatch,
+                  input_bytes,
+                  fill_input = std::move(fill_input),
+                  availability_error = std::move(availability_error)](std::string&) {
+        auto st = std::make_unique<GpuPreparedState>();
+        st->backend = backend;
+        st->work_count = spec.work_count;
+        st->dispatch = dispatch;
+        const auto& caps = backend->capabilities();
+        if (!caps.available) {
+            st->unavailable = true;
+            st->unsupported_error = caps.fatal_error.has_value()
+                                        ? to_structured_error(*caps.fatal_error, spec.test_id)
+                                        : StructuredError{
+                                              "vulkan",
+                                              format_vk_result(caps.init_result != 0 ? caps.init_result : -3),
+                                              "Vulkan context unavailable (no CPU fallback)",
+                                              spec.test_id,
+                                          };
+            return st;
+        }
+        if (availability_error) {
+            if (auto err = availability_error(caps, spec.test_id)) {
+                st->unavailable = true;
+                st->unsupported_error = std::move(err);
+                return st;
+            }
+        }
+        st->input_bytes.resize(input_bytes);
+        fill_input(st->input_bytes);
+        return st;
+    };
+
+    op.run_slice = [](PreparedWorkload& base,
+                      const std::vector<std::int32_t>&,
+                      const std::function<void(std::int32_t, std::uint32_t&, std::uint32_t&, bool&, StructuredError&)>&,
+                      const std::atomic<bool>& cancel_flag) {
+        return run_gpu_dispatch_slice(base, cancel_flag);
+    };
+}
+
 CpuWorkloadOps make_fp32_workload(RunProfile profile, std::shared_ptr<IGpuComputeBackend> backend) {
     const std::uint32_t elements = (profile == RunProfile::Quick) ? 131072U : 524288U;
     const std::uint32_t iterations = (profile == RunProfile::Quick) ? 128U : 512U;
@@ -764,52 +853,25 @@ CpuWorkloadOps make_fp32_workload(RunProfile profile, std::shared_ptr<IGpuComput
         "gpu",
     };
 
-    op.prepare = [backend, spec = op.spec, elements, iterations, work_flops](std::string&) {
-        auto st = std::make_unique<GpuPreparedState>();
-        st->backend = backend;
-        st->work_count = work_flops;
-        st->dispatch = GpuDispatchParams{
-            GpuKernelKind::Fp32Fma,
-            spec.test_id,
-            shaders::kFmaFp32SpvWords.data(),
-            shaders::kFmaFp32SpvWords.size(),
-            std::string(shaders::kFmaFp32SpvSha256),
-            64U,
-            elements,
-            iterations,
-            kScale,
-            kBias,
-            1U,
-            500'000'000ULL,
-            spec.required_bytes,
-        };
-        const auto& caps = backend->capabilities();
-        if (!caps.available) {
-            st->unavailable = true;
-            st->unsupported_error = caps.fatal_error.has_value()
-                                        ? to_structured_error(*caps.fatal_error, spec.test_id)
-                                        : StructuredError{
-                                              "vulkan",
-                                              format_vk_result(caps.init_result != 0 ? caps.init_result : -3),
-                                              "Vulkan context unavailable (no CPU fallback)",
-                                              spec.test_id,
-                                          };
-            return st;
-        }
-        st->input_bytes.resize(static_cast<std::size_t>(elements) * sizeof(float));
-        auto* in_f = reinterpret_cast<float*>(st->input_bytes.data());
-        for (std::uint32_t i = 0U; i < elements; ++i) {
-            in_f[i] = static_cast<float>(i % 64U) * 0.03125f;
-        }
-        return st;
-    };
-
-    op.run_slice = [](PreparedWorkload& base,
-                      const std::vector<std::int32_t>&,
-                      const std::function<void(std::int32_t, std::uint32_t&, std::uint32_t&, bool&, StructuredError&)>&,
-                      const std::atomic<bool>& cancel_flag) {
-        return run_gpu_dispatch_slice(base, cancel_flag);
-    };
+    attach_compute_execution(
+        op,
+        backend,
+        GpuKernelKind::Fp32Fma,
+        shaders::kFmaFp32SpvWords.data(),
+        shaders::kFmaFp32SpvWords.size(),
+        shaders::kFmaFp32SpvSha256,
+        elements,
+        iterations,
+        kScale,
+        kBias,
+        1U,
+        static_cast<std::size_t>(elements) * sizeof(float),
+        [elements](std::vector<std::uint8_t>& input_bytes) {
+            auto* in_f = reinterpret_cast<float*>(input_bytes.data());
+            for (std::uint32_t i = 0U; i < elements; ++i) {
+                in_f[i] = static_cast<float>(i % 64U) * 0.03125f;
+            }
+        });
 
     op.validate = [elements, iterations](const PreparedWorkload& base,
                                          const SliceExecution&) -> ValidationReport {
@@ -902,62 +964,37 @@ CpuWorkloadOps make_fp16_workload(RunProfile profile, std::shared_ptr<IGpuComput
         "gpu",
     };
 
-    op.prepare = [backend, spec = op.spec, elements, iterations, work_flops](std::string&) {
-        auto st = std::make_unique<GpuPreparedState>();
-        st->backend = backend;
-        st->work_count = work_flops;
-        st->dispatch = GpuDispatchParams{
-            GpuKernelKind::Fp16Fma,
-            spec.test_id,
-            shaders::kFmaFp16SpvWords.data(),
-            shaders::kFmaFp16SpvWords.size(),
-            std::string(shaders::kFmaFp16SpvSha256),
-            64U,
-            elements,
-            iterations,
-            kScale,
-            kBias,
-            1U,
-            500'000'000ULL,
-            spec.required_bytes,
-        };
-        const auto& caps = backend->capabilities();
-        if (!caps.available) {
-            st->unavailable = true;
-            st->unsupported_error = caps.fatal_error.has_value()
-                                        ? to_structured_error(*caps.fatal_error, spec.test_id)
-                                        : StructuredError{
-                                              "vulkan",
-                                              format_vk_result(caps.init_result != 0 ? caps.init_result : -3),
-                                              "Vulkan context unavailable (no CPU fallback)",
-                                              spec.test_id,
-                                          };
-            return st;
-        }
-        if (!(caps.features.shader_float16 && caps.features.storage_buffer_16bit_access)) {
-            st->unavailable = true;
-            st->unsupported_error = StructuredError{
+    attach_compute_execution(
+        op,
+        backend,
+        GpuKernelKind::Fp16Fma,
+        shaders::kFmaFp16SpvWords.data(),
+        shaders::kFmaFp16SpvWords.size(),
+        shaders::kFmaFp16SpvSha256,
+        elements,
+        iterations,
+        kScale,
+        kBias,
+        1U,
+        static_cast<std::size_t>(elements) * sizeof(std::uint16_t),
+        [elements](std::vector<std::uint8_t>& input_bytes) {
+            auto* in_h = reinterpret_cast<std::uint16_t*>(input_bytes.data());
+            for (std::uint32_t i = 0U; i < elements; ++i) {
+                in_h[i] = float32_to_fp16_bits(static_cast<float>(i % 32U) * 0.0625f);
+            }
+        },
+        [](const VulkanCapabilityReport& caps, const std::string& test_id)
+            -> std::optional<StructuredError> {
+            if (caps.features.shader_float16 && caps.features.storage_buffer_16bit_access) {
+                return std::nullopt;
+            }
+            return StructuredError{
                 "vulkan",
                 format_vk_result(-8),
                 "FP16 compute gated: requires shaderFloat16 and storageBuffer16BitAccess",
-                spec.test_id,
+                test_id,
             };
-            return st;
-        }
-        st->input_bytes.resize(static_cast<std::size_t>(elements) * sizeof(std::uint16_t));
-        auto* in_h = reinterpret_cast<std::uint16_t*>(st->input_bytes.data());
-        for (std::uint32_t i = 0U; i < elements; ++i) {
-            in_h[i] = float32_to_fp16_bits(static_cast<float>(i % 32U) * 0.0625f);
-        }
-        return st;
-    };
-
-    op.run_slice = [](PreparedWorkload& base,
-                      const std::vector<std::int32_t>&,
-                      const std::function<void(std::int32_t, std::uint32_t&, std::uint32_t&, bool&, StructuredError&)>&,
-                      const std::atomic<bool>& cancel_flag) {
-        return run_gpu_dispatch_slice(base, cancel_flag);
-    };
+        });
 
     op.validate = [elements, iterations](const PreparedWorkload& base,
                                          const SliceExecution&) -> ValidationReport {
@@ -1055,53 +1092,26 @@ CpuWorkloadOps make_buffer_bandwidth_workload(RunProfile profile,
         "gpu",
     };
 
-    op.prepare = [backend, spec = op.spec, vec4_count, passes, buffer_bytes, work_bytes](std::string&) {
-        auto st = std::make_unique<GpuPreparedState>();
-        st->backend = backend;
-        st->work_count = work_bytes;
-        st->dispatch = GpuDispatchParams{
-            GpuKernelKind::BufferBandwidth,
-            spec.test_id,
-            shaders::kBufferBwSpvWords.data(),
-            shaders::kBufferBwSpvWords.size(),
-            std::string(shaders::kBufferBwSpvSha256),
-            64U,
-            vec4_count,
-            0U,
-            0.0f,
-            kBias,
-            passes,
-            500'000'000ULL,
-            spec.required_bytes,
-        };
-        const auto& caps = backend->capabilities();
-        if (!caps.available) {
-            st->unavailable = true;
-            st->unsupported_error = caps.fatal_error.has_value()
-                                        ? to_structured_error(*caps.fatal_error, spec.test_id)
-                                        : StructuredError{
-                                              "vulkan",
-                                              format_vk_result(caps.init_result != 0 ? caps.init_result : -3),
-                                              "Vulkan context unavailable (no CPU fallback)",
-                                              spec.test_id,
-                                          };
-            return st;
-        }
-        st->input_bytes.resize(static_cast<std::size_t>(buffer_bytes));
-        auto* in_f = reinterpret_cast<float*>(st->input_bytes.data());
-        const std::size_t float_count = static_cast<std::size_t>(vec4_count) * 4U;
-        for (std::size_t i = 0U; i < float_count; ++i) {
-            in_f[i] = static_cast<float>(i & 255U) * 0.125f;
-        }
-        return st;
-    };
-
-    op.run_slice = [](PreparedWorkload& base,
-                      const std::vector<std::int32_t>&,
-                      const std::function<void(std::int32_t, std::uint32_t&, std::uint32_t&, bool&, StructuredError&)>&,
-                      const std::atomic<bool>& cancel_flag) {
-        return run_gpu_dispatch_slice(base, cancel_flag);
-    };
+    attach_compute_execution(
+        op,
+        backend,
+        GpuKernelKind::BufferBandwidth,
+        shaders::kBufferBwSpvWords.data(),
+        shaders::kBufferBwSpvWords.size(),
+        shaders::kBufferBwSpvSha256,
+        vec4_count,
+        0U,
+        0.0f,
+        kBias,
+        passes,
+        static_cast<std::size_t>(buffer_bytes),
+        [vec4_count](std::vector<std::uint8_t>& input_bytes) {
+            auto* in_f = reinterpret_cast<float*>(input_bytes.data());
+            const std::size_t float_count = static_cast<std::size_t>(vec4_count) * 4U;
+            for (std::size_t i = 0U; i < float_count; ++i) {
+                in_f[i] = static_cast<float>(i & 255U) * 0.125f;
+            }
+        });
 
     op.validate = [vec4_count, passes, buffer_bytes](const PreparedWorkload& base,
                                                       const SliceExecution&) -> ValidationReport {
@@ -1195,22 +1205,25 @@ std::vector<CpuWorkloadOps> build_p0_gpu_full_suite(
 }
 
 std::vector<std::uint8_t> build_reference_calibration_texture_256() {
-    constexpr std::uint32_t kSize = 256U;
-    std::vector<std::uint8_t> tex(kSize * kSize * 4U);
-    for (std::uint32_t y = 0U; y < kSize; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kSize);
-        for (std::uint32_t x = 0U; x < kSize; ++x) {
-            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kSize);
-            const std::uint32_t tile = ((x / 16U) + (y / 16U)) & 1U;
-            const float b = (tile == 0U) ? 0.72f : 0.34f;
-            const std::size_t off = (static_cast<std::size_t>(y) * kSize + x) * 4U;
-            tex[off + 0U] = float_to_unorm8(0.20f + 0.65f * u);
-            tex[off + 1U] = float_to_unorm8(0.20f + 0.65f * v);
-            tex[off + 2U] = float_to_unorm8(b);
-            tex[off + 3U] = 255U;
+    static const std::vector<std::uint8_t> kTex = [] {
+        constexpr std::uint32_t kSize = 256U;
+        std::vector<std::uint8_t> tex(kSize * kSize * 4U);
+        for (std::uint32_t y = 0U; y < kSize; ++y) {
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kSize);
+            for (std::uint32_t x = 0U; x < kSize; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kSize);
+                const std::uint32_t tile = ((x / 16U) + (y / 16U)) & 1U;
+                const float b = (tile == 0U) ? 0.72f : 0.34f;
+                const std::size_t off = (static_cast<std::size_t>(y) * kSize + x) * 4U;
+                tex[off + 0U] = float_to_unorm8(0.20f + 0.65f * u);
+                tex[off + 1U] = float_to_unorm8(0.20f + 0.65f * v);
+                tex[off + 2U] = float_to_unorm8(b);
+                tex[off + 3U] = 255U;
+            }
         }
-    }
-    return tex;
+        return tex;
+    }();
+    return kTex;
 }
 
 namespace {
@@ -1521,7 +1534,7 @@ std::string comparability_group_key(const WorkloadResult& r) {
                "|" + g.presentation_mode +
                "|" + g.vertex_shader_sha256 +
                "|" + g.fragment_shader_sha256;
-        append_optional_fps_basis(key, g);
+        key += "|" + g.fps_basis;
     }
     if (r.storage_meta.has_value()) {
         const auto& sm = *r.storage_meta;
