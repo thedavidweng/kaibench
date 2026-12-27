@@ -14,6 +14,8 @@
 #include <map>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -136,28 +138,30 @@ std::string format_epoch_utc(std::uint64_t epoch_s) {
     return std::string(buf);
 }
 
-void populate_sort_metadata(SavedReportEntry& entry) {
+void compute_sort_metadata(const bench::BenchmarkReport& report,
+                           std::uint64_t& sort_epoch_s,
+                           std::string& display_datetime) {
     std::uint64_t parsed_epoch = 0ULL;
     std::string display;
-    if (!entry.report.created_at_utc.empty() &&
-        parse_iso_utc(entry.report.created_at_utc, parsed_epoch, display)) {
-        entry.sort_epoch_s =
-            (entry.report.created_at_epoch_s > 0ULL) ? entry.report.created_at_epoch_s : parsed_epoch;
-        entry.display_datetime = std::move(display);
+    if (!report.created_at_utc.empty() &&
+        parse_iso_utc(report.created_at_utc, parsed_epoch, display)) {
+        sort_epoch_s =
+            (report.created_at_epoch_s > 0ULL) ? report.created_at_epoch_s : parsed_epoch;
+        display_datetime = std::move(display);
         return;
     }
-    if (entry.report.created_at_epoch_s > 0ULL) {
-        entry.sort_epoch_s = entry.report.created_at_epoch_s;
-        entry.display_datetime = format_epoch_utc(entry.report.created_at_epoch_s);
+    if (report.created_at_epoch_s > 0ULL) {
+        sort_epoch_s = report.created_at_epoch_s;
+        display_datetime = format_epoch_utc(report.created_at_epoch_s);
         return;
     }
-    if (parse_run_id_timestamp(entry.report.run_id, parsed_epoch, display)) {
-        entry.sort_epoch_s = parsed_epoch;
-        entry.display_datetime = std::move(display);
+    if (parse_run_id_timestamp(report.run_id, parsed_epoch, display)) {
+        sort_epoch_s = parsed_epoch;
+        display_datetime = std::move(display);
         return;
     }
-    entry.sort_epoch_s = 0ULL;
-    entry.display_datetime = "Unknown time";
+    sort_epoch_s = 0ULL;
+    display_datetime = "Unknown time";
 }
 
 bool is_valid_kaibench_report(const bench::BenchmarkReport& rep) noexcept {
@@ -580,7 +584,9 @@ HistoryLoadResult list_saved_reports(const std::string& directory,
         std::sort(json_files.begin(),
                   json_files.end(),
                   [](const std::filesystem::path& a, const std::filesystem::path& b) {
-                      return a.filename().string() < b.filename().string();
+                      // All entries share the same parent directory, so comparing the
+                      // native full paths orders by filename without allocating.
+                      return a.native() < b.native();
                   });
 
         std::vector<std::string> scanned_paths;
@@ -597,8 +603,11 @@ HistoryLoadResult list_saved_reports(const std::string& directory,
             bench::BenchmarkReport rep{};
             bool valid = false;
             bool cached = false;
+            std::uint64_t sort_epoch_s = 0ULL;
+            std::string display_datetime;
             if (stat_ok) {
-                cached = HistoryIndex::instance().lookup(path_str, fsize, mtime_ns, valid, rep);
+                cached = HistoryIndex::instance().lookup(path_str, fsize, mtime_ns, valid, rep,
+                                                         sort_epoch_s, display_datetime);
             }
             if (!cached) {
                 std::string contents;
@@ -628,8 +637,12 @@ HistoryLoadResult list_saved_reports(const std::string& directory,
                     }
                     valid = parsed;
                 }
+                if (valid) {
+                    compute_sort_metadata(rep, sort_epoch_s, display_datetime);
+                }
                 if (stat_ok) {
-                    HistoryIndex::instance().store(path_str, fsize, mtime_ns, valid, rep);
+                    HistoryIndex::instance().store(path_str, fsize, mtime_ns, valid, rep,
+                                                   sort_epoch_s, display_datetime);
                 }
             }
 
@@ -659,7 +672,8 @@ HistoryLoadResult list_saved_reports(const std::string& directory,
                     entry.file_path = p.string();
                     entry.file_name = p.filename().string();
                     entry.report = std::move(rep);
-                    populate_sort_metadata(entry);
+                    entry.sort_epoch_s = sort_epoch_s;
+                    entry.display_datetime = display_datetime;
                     out.entries[existing->second] = std::move(entry);
                 } else {
                     out.skipped_files.push_back(p.filename().string());
@@ -676,7 +690,8 @@ HistoryLoadResult list_saved_reports(const std::string& directory,
             entry.file_path = p.string();
             entry.file_name = p.filename().string();
             entry.report = std::move(rep);
-            populate_sort_metadata(entry);
+            entry.sort_epoch_s = sort_epoch_s;
+            entry.display_datetime = display_datetime;
             seen_run_ids.emplace(entry.report.run_id, out.entries.size());
             if (!is_legacy) {
                 primary_run_ids.emplace(entry.report.run_id, true);
