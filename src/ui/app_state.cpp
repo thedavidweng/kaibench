@@ -1,5 +1,7 @@
 #include "ui/app_state.hpp"
 
+#include "ui/detail/nav_layout.hpp"
+
 #include "i18n/strings.hpp"
 
 #include <algorithm>
@@ -171,165 +173,6 @@ void execute_clear_confirm(AppState& state) {
 }
 
 
-void handle_suite_buttons(AppState& state,
-                          SuiteFocusItem& focus_item,
-                          const char* suite_id,
-                          Str suite_label,
-                          std::uint32_t buttons_pressed) {
-    if ((buttons_pressed & NavButton::B) != 0U) {
-        state.focus_zone = FocusZone::Sidebar;
-        state.focused_nav_index = static_cast<std::size_t>(state.active_page);
-        return;
-    }
-    if ((buttons_pressed & NavButton::Left) != 0U) {
-        if (focus_item == SuiteFocusItem::RunStandard) {
-            focus_item = SuiteFocusItem::RunQuick;
-        } else {
-            state.focus_zone = FocusZone::Sidebar;
-            state.focused_nav_index = static_cast<std::size_t>(state.active_page);
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Right) != 0U) {
-        if (focus_item == SuiteFocusItem::RunQuick) {
-            focus_item = SuiteFocusItem::RunStandard;
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Down) != 0U) {
-        if (focus_item == SuiteFocusItem::RunQuick || focus_item == SuiteFocusItem::RunStandard) {
-            if (state.max_content_scroll > 0U) {
-                focus_item = SuiteFocusItem::ResultsList;
-            }
-        } else if (state.content_scroll < state.max_content_scroll) {
-            ++state.content_scroll;
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Up) != 0U) {
-        if (focus_item == SuiteFocusItem::ResultsList) {
-            if (state.content_scroll > 0U) {
-                --state.content_scroll;
-            } else {
-                focus_item = SuiteFocusItem::RunQuick;
-            }
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::A) != 0U) {
-        if (focus_item == SuiteFocusItem::RunQuick) {
-            request_benchmark(state, suite_id, bench::RunProfile::Quick, suite_label);
-        } else if (focus_item == SuiteFocusItem::RunStandard) {
-            request_benchmark(state, suite_id, bench::RunProfile::Standard, suite_label);
-        }
-    }
-}
-
-bool handle_suite_touch(AppState& state,
-                        SuiteFocusItem& focus_item,
-                        const char* suite_id,
-                        Str suite_label,
-                        const TouchInput& touch) {
-    if (in_rect(touch.x_logical, touch.y_logical, kBtnLeftX0, kBtnY0, kBtnLeftX1, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        focus_item = SuiteFocusItem::RunQuick;
-        request_benchmark(state, suite_id, bench::RunProfile::Quick, suite_label);
-        return true;
-    }
-    if (in_rect(touch.x_logical, touch.y_logical, kBtnRightX0, kBtnY0, kBtnRightX1, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        focus_item = SuiteFocusItem::RunStandard;
-        request_benchmark(state, suite_id, bench::RunProfile::Standard, suite_label);
-        return true;
-    }
-    return false;
-}
-
-void handle_storage_buttons(AppState& state, std::uint32_t buttons_pressed) {
-    if ((buttons_pressed & NavButton::B) != 0U) {
-        state.focus_zone = FocusZone::Sidebar;
-        state.focused_nav_index = static_cast<std::size_t>(PageId::Storage);
-        return;
-    }
-    if ((buttons_pressed & NavButton::Left) != 0U) {
-        if (state.storage_focus == StorageFocusItem::RunSweep) {
-            state.storage_focus = StorageFocusItem::RunStandard;
-        } else if (state.storage_focus == StorageFocusItem::RunStandard) {
-            state.storage_focus = StorageFocusItem::RunQuick;
-        } else {
-            state.focus_zone = FocusZone::Sidebar;
-            state.focused_nav_index = static_cast<std::size_t>(PageId::Storage);
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Right) != 0U) {
-        if (state.storage_focus == StorageFocusItem::RunQuick) {
-            state.storage_focus = StorageFocusItem::RunStandard;
-        } else if (state.storage_focus == StorageFocusItem::RunStandard) {
-            state.storage_focus = StorageFocusItem::RunSweep;
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Down) != 0U) {
-        if (state.storage_focus != StorageFocusItem::ResultsList) {
-            if (state.max_content_scroll > 0U) {
-                state.storage_focus = StorageFocusItem::ResultsList;
-            }
-        } else if (state.content_scroll < state.max_content_scroll) {
-            ++state.content_scroll;
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Up) != 0U) {
-        if (state.storage_focus == StorageFocusItem::ResultsList) {
-            if (state.content_scroll > 0U) {
-                --state.content_scroll;
-            } else {
-                state.storage_focus = StorageFocusItem::RunQuick;
-            }
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::X) != 0U) {
-        const auto prof = (state.storage_focus == StorageFocusItem::RunQuick)
-                              ? bench::RunProfile::Quick
-                              : bench::RunProfile::Standard;
-        request_benchmark(state, "storage_sweep", prof, Str::SuiteStorageSweep);
-        return;
-    }
-    if ((buttons_pressed & NavButton::A) != 0U) {
-        if (state.storage_focus == StorageFocusItem::RunQuick) {
-            request_benchmark(state, "storage", bench::RunProfile::Quick, Str::PageStorage);
-        } else if (state.storage_focus == StorageFocusItem::RunStandard) {
-            request_benchmark(state, "storage", bench::RunProfile::Standard, Str::PageStorage);
-        } else if (state.storage_focus == StorageFocusItem::RunSweep) {
-            request_benchmark(state, "storage_sweep", bench::RunProfile::Standard, Str::SuiteStorageSweep);
-        }
-    }
-}
-
-bool handle_storage_touch(AppState& state, const TouchInput& touch) {
-    if (in_rect(touch.x_logical, touch.y_logical, 175, kBtnY0, 316, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        state.storage_focus = StorageFocusItem::RunQuick;
-        request_benchmark(state, "storage", bench::RunProfile::Quick, Str::PageStorage);
-        return true;
-    }
-    if (in_rect(touch.x_logical, touch.y_logical, 326, kBtnY0, 467, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        state.storage_focus = StorageFocusItem::RunStandard;
-        request_benchmark(state, "storage", bench::RunProfile::Standard, Str::PageStorage);
-        return true;
-    }
-    if (in_rect(touch.x_logical, touch.y_logical, 477, kBtnY0, 618, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        state.storage_focus = StorageFocusItem::RunSweep;
-        request_benchmark(state, "storage_sweep", bench::RunProfile::Standard, Str::SuiteStorageSweep);
-        return true;
-    }
-    return false;
-}
-
 void cycle_stress_preset_ui(AppState& state) {
     state.stress_preset = bench::next_stress_preset(state.stress_preset);
     const std::uint32_t mins = bench::stress_preset_seconds(state.stress_preset) / 60U;
@@ -343,66 +186,6 @@ void trigger_stress_target(AppState& state, bench::StressTarget target) {
     }
     const char* suite_id = bench::make_stress_suite_id(target, state.stress_preset);
     request_benchmark(state, suite_id, bench::RunProfile::Standard, Str::PageStressTest);
-}
-
-void handle_stress_buttons(AppState& state, std::uint32_t buttons_pressed) {
-    if ((buttons_pressed & NavButton::B) != 0U) {
-        state.focus_zone = FocusZone::Sidebar;
-        state.focused_nav_index = static_cast<std::size_t>(PageId::StressTest);
-        return;
-    }
-    if ((buttons_pressed & NavButton::X) != 0U) {
-        cycle_stress_preset_ui(state);
-        return;
-    }
-    if ((buttons_pressed & NavButton::Left) != 0U) {
-        if (state.stress_focus == StressFocusItem::RunGpu) {
-            state.stress_focus = StressFocusItem::RunCpu;
-        } else if (state.stress_focus == StressFocusItem::RunCpu) {
-            state.stress_focus = StressFocusItem::Preset;
-        } else {
-            state.focus_zone = FocusZone::Sidebar;
-            state.focused_nav_index = static_cast<std::size_t>(PageId::StressTest);
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Right) != 0U) {
-        if (state.stress_focus == StressFocusItem::Preset) {
-            state.stress_focus = StressFocusItem::RunCpu;
-        } else if (state.stress_focus == StressFocusItem::RunCpu) {
-            state.stress_focus = StressFocusItem::RunGpu;
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Down) != 0U) {
-        if (state.stress_focus != StressFocusItem::ResultsList) {
-            if (state.max_content_scroll > 0U) {
-                state.stress_focus = StressFocusItem::ResultsList;
-            }
-        } else if (state.content_scroll < state.max_content_scroll) {
-            ++state.content_scroll;
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::Up) != 0U) {
-        if (state.stress_focus == StressFocusItem::ResultsList) {
-            if (state.content_scroll > 0U) {
-                --state.content_scroll;
-            } else {
-                state.stress_focus = StressFocusItem::RunCpu;
-            }
-        }
-        return;
-    }
-    if ((buttons_pressed & NavButton::A) != 0U) {
-        if (state.stress_focus == StressFocusItem::Preset) {
-            cycle_stress_preset_ui(state);
-        } else if (state.stress_focus == StressFocusItem::RunCpu) {
-            trigger_stress_target(state, bench::StressTarget::Cpu);
-        } else if (state.stress_focus == StressFocusItem::RunGpu) {
-            trigger_stress_target(state, bench::StressTarget::Gpu);
-        }
-    }
 }
 
 void start_host_profile_scan(AppState& state) {
@@ -438,31 +221,180 @@ void request_host_allocation_test(AppState& state) {
     state.cta_notice = tr(Str::NoticeReviewScreen);
 }
 
-void handle_host_profile_buttons(AppState& state, std::uint32_t buttons_pressed) {
+bool suite_nav_model_for(PageId page, detail::SuiteNavModel& model) noexcept {
+    switch (page) {
+        case PageId::Cpu:
+        case PageId::Gpu:
+        case PageId::Memory:
+            model = detail::SuiteNavModel::Suite;
+            return true;
+        case PageId::Storage:
+            model = detail::SuiteNavModel::Storage;
+            return true;
+        case PageId::StressTest:
+            model = detail::SuiteNavModel::Stress;
+            return true;
+        case PageId::HostProfile:
+            model = detail::SuiteNavModel::HostProfile;
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::uint8_t nav_focus_index(const AppState& state) noexcept {
+    switch (state.active_page) {
+        case PageId::Cpu:
+            return static_cast<std::uint8_t>(state.cpu_focus);
+        case PageId::Gpu:
+            return static_cast<std::uint8_t>(state.gpu_focus);
+        case PageId::Memory:
+            return static_cast<std::uint8_t>(state.memory_focus);
+        case PageId::Storage:
+            return static_cast<std::uint8_t>(state.storage_focus);
+        case PageId::StressTest:
+            return static_cast<std::uint8_t>(state.stress_focus);
+        case PageId::HostProfile:
+            return static_cast<std::uint8_t>(state.host_profile_focus);
+        default:
+            return 0U;
+    }
+}
+
+void set_nav_focus_index(AppState& state, std::uint8_t index) noexcept {
+    switch (state.active_page) {
+        case PageId::Cpu:
+            state.cpu_focus = static_cast<SuiteFocusItem>(index);
+            break;
+        case PageId::Gpu:
+            state.gpu_focus = static_cast<SuiteFocusItem>(index);
+            break;
+        case PageId::Memory:
+            state.memory_focus = static_cast<SuiteFocusItem>(index);
+            break;
+        case PageId::Storage:
+            state.storage_focus = static_cast<StorageFocusItem>(index);
+            break;
+        case PageId::StressTest:
+            state.stress_focus = static_cast<StressFocusItem>(index);
+            break;
+        case PageId::HostProfile:
+            state.host_profile_focus = static_cast<HostProfileFocusItem>(index);
+            break;
+        default:
+            break;
+    }
+}
+
+const char* suite_id_for_page(PageId page) noexcept {
+    switch (page) {
+        case PageId::Cpu:
+            return "cpu";
+        case PageId::Gpu:
+            return "gpu";
+        default:
+            return "memory";
+    }
+}
+
+Str suite_label_for_page(PageId page) noexcept {
+    switch (page) {
+        case PageId::Cpu:
+            return Str::PageCpu;
+        case PageId::Gpu:
+            return Str::PageGpu;
+        default:
+            return Str::PageMemory;
+    }
+}
+
+void activate_nav_item(AppState& state, detail::NavItemAction action) {
+    switch (action) {
+        case detail::NavItemAction::SuiteQuick:
+            request_benchmark(state, suite_id_for_page(state.active_page), bench::RunProfile::Quick,
+                              suite_label_for_page(state.active_page));
+            return;
+        case detail::NavItemAction::SuiteStandard:
+            request_benchmark(state, suite_id_for_page(state.active_page), bench::RunProfile::Standard,
+                              suite_label_for_page(state.active_page));
+            return;
+        case detail::NavItemAction::StorageQuick:
+            request_benchmark(state, "storage", bench::RunProfile::Quick, Str::PageStorage);
+            return;
+        case detail::NavItemAction::StorageStandard:
+            request_benchmark(state, "storage", bench::RunProfile::Standard, Str::PageStorage);
+            return;
+        case detail::NavItemAction::StorageSweep:
+            request_benchmark(state, "storage_sweep", bench::RunProfile::Standard,
+                              Str::SuiteStorageSweep);
+            return;
+        case detail::NavItemAction::StressPreset:
+            cycle_stress_preset_ui(state);
+            return;
+        case detail::NavItemAction::StressCpu:
+            trigger_stress_target(state, bench::StressTarget::Cpu);
+            return;
+        case detail::NavItemAction::StressGpu:
+            trigger_stress_target(state, bench::StressTarget::Gpu);
+            return;
+        case detail::NavItemAction::HostScan:
+            start_host_profile_scan(state);
+            return;
+        case detail::NavItemAction::HostAllocation:
+            request_host_allocation_test(state);
+            return;
+    }
+}
+
+void activate_nav_x_action(AppState& state, const detail::SuitePageDescriptor& desc) {
+    switch (desc.x_action) {
+        case detail::NavXAction::StorageSweep: {
+            const auto profile = nav_focus_index(state) == 0U ? bench::RunProfile::Quick
+                                                              : bench::RunProfile::Standard;
+            request_benchmark(state, "storage_sweep", profile, Str::SuiteStorageSweep);
+            return;
+        }
+        case detail::NavXAction::StressCyclePreset:
+            cycle_stress_preset_ui(state);
+            return;
+        case detail::NavXAction::None:
+            return;
+    }
+}
+
+void handle_declarative_suite_buttons(AppState& state,
+                                      const detail::SuitePageDescriptor& desc,
+                                      std::uint32_t buttons_pressed) {
     if ((buttons_pressed & NavButton::B) != 0U) {
         state.focus_zone = FocusZone::Sidebar;
-        state.focused_nav_index = static_cast<std::size_t>(PageId::HostProfile);
+        state.focused_nav_index = static_cast<std::size_t>(state.active_page);
         return;
     }
+    if (desc.x_before_navigation && (buttons_pressed & NavButton::X) != 0U) {
+        activate_nav_x_action(state, desc);
+        return;
+    }
+
+    const std::uint8_t focus = nav_focus_index(state);
     if ((buttons_pressed & NavButton::Left) != 0U) {
-        if (state.host_profile_focus == HostProfileFocusItem::AllocationTest) {
-            state.host_profile_focus = HostProfileFocusItem::Scan;
+        if (focus > 0U && focus < desc.button_count) {
+            set_nav_focus_index(state, focus - 1U);
         } else {
             state.focus_zone = FocusZone::Sidebar;
-            state.focused_nav_index = static_cast<std::size_t>(PageId::HostProfile);
+            state.focused_nav_index = static_cast<std::size_t>(state.active_page);
         }
         return;
     }
     if ((buttons_pressed & NavButton::Right) != 0U) {
-        if (state.host_profile_focus == HostProfileFocusItem::Scan) {
-            state.host_profile_focus = HostProfileFocusItem::AllocationTest;
+        if (focus + 1U < desc.button_count) {
+            set_nav_focus_index(state, focus + 1U);
         }
         return;
     }
     if ((buttons_pressed & NavButton::Down) != 0U) {
-        if (state.host_profile_focus != HostProfileFocusItem::ResultsList) {
+        if (focus != desc.button_count) {
             if (state.max_content_scroll > 0U) {
-                state.host_profile_focus = HostProfileFocusItem::ResultsList;
+                set_nav_focus_index(state, desc.button_count);
             }
         } else if (state.content_scroll < state.max_content_scroll) {
             ++state.content_scroll;
@@ -470,57 +402,41 @@ void handle_host_profile_buttons(AppState& state, std::uint32_t buttons_pressed)
         return;
     }
     if ((buttons_pressed & NavButton::Up) != 0U) {
-        if (state.host_profile_focus == HostProfileFocusItem::ResultsList) {
+        if (focus == desc.button_count) {
             if (state.content_scroll > 0U) {
                 --state.content_scroll;
             } else {
-                state.host_profile_focus = HostProfileFocusItem::Scan;
+                set_nav_focus_index(state, desc.up_focus_index);
             }
         }
         return;
     }
-    if ((buttons_pressed & NavButton::A) != 0U) {
-        if (state.host_profile_focus == HostProfileFocusItem::Scan) {
-            start_host_profile_scan(state);
-        } else if (state.host_profile_focus == HostProfileFocusItem::AllocationTest) {
-            request_host_allocation_test(state);
+    if (!desc.x_before_navigation && desc.x_action != detail::NavXAction::None &&
+        (buttons_pressed & NavButton::X) != 0U) {
+        activate_nav_x_action(state, desc);
+        return;
+    }
+    if ((buttons_pressed & NavButton::A) != 0U && focus < desc.button_count) {
+        for (std::uint8_t i = 0U; i < desc.button_count; ++i) {
+            if (desc.buttons[i].focus_index == focus) {
+                activate_nav_item(state, desc.buttons[i].action);
+                return;
+            }
         }
     }
 }
 
-bool handle_host_profile_touch(AppState& state, const TouchInput& touch) {
-    if (in_rect(touch.x_logical, touch.y_logical, 175, kBtnY0, 391, kBtnY1)) {
+bool handle_declarative_suite_touch(AppState& state,
+                                    const detail::SuitePageDescriptor& desc,
+                                    const TouchInput& touch) {
+    for (std::uint8_t i = 0U; i < desc.button_count; ++i) {
+        const detail::NavButtonItem& item = desc.buttons[i];
+        if (!detail::contains_logical_point(item.rect, touch.x_logical, touch.y_logical)) {
+            continue;
+        }
         state.focus_zone = FocusZone::Content;
-        state.host_profile_focus = HostProfileFocusItem::Scan;
-        start_host_profile_scan(state);
-        return true;
-    }
-    if (in_rect(touch.x_logical, touch.y_logical, 401, kBtnY0, 618, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        state.host_profile_focus = HostProfileFocusItem::AllocationTest;
-        request_host_allocation_test(state);
-        return true;
-    }
-    return false;
-}
-
-bool handle_stress_touch(AppState& state, const TouchInput& touch) {
-    if (in_rect(touch.x_logical, touch.y_logical, 175, kBtnY0, 316, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        state.stress_focus = StressFocusItem::Preset;
-        cycle_stress_preset_ui(state);
-        return true;
-    }
-    if (in_rect(touch.x_logical, touch.y_logical, 326, kBtnY0, 467, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        state.stress_focus = StressFocusItem::RunCpu;
-        trigger_stress_target(state, bench::StressTarget::Cpu);
-        return true;
-    }
-    if (in_rect(touch.x_logical, touch.y_logical, 477, kBtnY0, 618, kBtnY1)) {
-        state.focus_zone = FocusZone::Content;
-        state.stress_focus = StressFocusItem::RunGpu;
-        trigger_stress_target(state, bench::StressTarget::Gpu);
+        set_nav_focus_index(state, item.focus_index);
+        activate_nav_item(state, item.action);
         return true;
     }
     return false;
@@ -840,28 +756,10 @@ void AppState::apply_buttons(std::uint32_t buttons_pressed) {
     }
 
     // FocusZone::Content
-    if (active_page == PageId::Cpu) {
-        handle_suite_buttons(*this, cpu_focus, "cpu", Str::PageCpu, buttons_pressed);
-        return;
-    }
-    if (active_page == PageId::Gpu) {
-        handle_suite_buttons(*this, gpu_focus, "gpu", Str::PageGpu, buttons_pressed);
-        return;
-    }
-    if (active_page == PageId::Memory) {
-        handle_suite_buttons(*this, memory_focus, "memory", Str::PageMemory, buttons_pressed);
-        return;
-    }
-    if (active_page == PageId::Storage) {
-        handle_storage_buttons(*this, buttons_pressed);
-        return;
-    }
-    if (active_page == PageId::StressTest) {
-        handle_stress_buttons(*this, buttons_pressed);
-        return;
-    }
-    if (active_page == PageId::HostProfile) {
-        handle_host_profile_buttons(*this, buttons_pressed);
+    detail::SuiteNavModel nav_model{};
+    if (suite_nav_model_for(active_page, nav_model)) {
+        handle_declarative_suite_buttons(*this, detail::suite_page_descriptor(nav_model),
+                                         buttons_pressed);
         return;
     }
     if (active_page == PageId::History) {
@@ -1045,35 +943,10 @@ void AppState::apply_touch(const TouchInput& touch) {
         }
     }
 
-    if (active_page == PageId::Cpu) {
-        if (handle_suite_touch(*this, cpu_focus, "cpu", Str::PageCpu, touch)) {
-            return;
-        }
-    }
-    if (active_page == PageId::Gpu) {
-        if (handle_suite_touch(*this, gpu_focus, "gpu", Str::PageGpu, touch)) {
-            return;
-        }
-    }
-    if (active_page == PageId::Memory) {
-        if (handle_suite_touch(*this, memory_focus, "memory", Str::PageMemory, touch)) {
-            return;
-        }
-    }
-    if (active_page == PageId::Storage) {
-        if (handle_storage_touch(*this, touch)) {
-            return;
-        }
-    }
-    if (active_page == PageId::StressTest) {
-        if (handle_stress_touch(*this, touch)) {
-            return;
-        }
-    }
-    if (active_page == PageId::HostProfile) {
-        if (handle_host_profile_touch(*this, touch)) {
-            return;
-        }
+    detail::SuiteNavModel nav_model{};
+    if (suite_nav_model_for(active_page, nav_model) &&
+        handle_declarative_suite_touch(*this, detail::suite_page_descriptor(nav_model), touch)) {
+        return;
     }
     if (active_page == PageId::History) {
         if (handle_history_touch(*this, touch)) {

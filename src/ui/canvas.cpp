@@ -3,6 +3,7 @@
 #include "ui/detail/span_raster.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,38 +32,24 @@ bool inside_rounded_rect_sub8(std::int64_t sx8,
     if (r8 <= 0) {
         return true;
     }
-    const std::int64_t r2 = r8 * r8;
-    if (sx8 < x0_8 + r8 && sy8 < y0_8 + r8) {
-        const std::int64_t dx = (x0_8 + r8) - sx8;
-        const std::int64_t dy = (y0_8 + r8) - sy8;
-        return dx * dx + dy * dy <= r2;
+    const bool in_left = sx8 < x0_8 + r8;
+    const bool in_right = sx8 >= x1_8 - r8;
+    const bool in_top = sy8 < y0_8 + r8;
+    const bool in_bottom = sy8 >= y1_8 - r8;
+    if ((!in_left && !in_right) || (!in_top && !in_bottom)) {
+        return true;
     }
-    if (sx8 >= x1_8 - r8 && sy8 < y0_8 + r8) {
-        const std::int64_t dx = sx8 - (x1_8 - r8);
-        const std::int64_t dy = (y0_8 + r8) - sy8;
-        return dx * dx + dy * dy <= r2;
-    }
-    if (sx8 < x0_8 + r8 && sy8 >= y1_8 - r8) {
-        const std::int64_t dx = (x0_8 + r8) - sx8;
-        const std::int64_t dy = sy8 - (y1_8 - r8);
-        return dx * dx + dy * dy <= r2;
-    }
-    if (sx8 >= x1_8 - r8 && sy8 >= y1_8 - r8) {
-        const std::int64_t dx = sx8 - (x1_8 - r8);
-        const std::int64_t dy = sy8 - (y1_8 - r8);
-        return dx * dx + dy * dy <= r2;
-    }
-    return true;
+    const std::int64_t cx8 = in_left ? x0_8 + r8 : x1_8 - r8;
+    const std::int64_t cy8 = in_top ? y0_8 + r8 : y1_8 - r8;
+    const std::int64_t dx = sx8 - cx8;
+    const std::int64_t dy = sy8 - cy8;
+    return dx * dx + dy * dy <= r8 * r8;
 }
 
 std::uint8_t coverage_from_hits_16(int hits) noexcept {
     if (hits <= 0) return 0U;
     if (hits >= 16) return 255U;
     return static_cast<std::uint8_t>((hits * 255 + 8) / 16);
-}
-
-std::uint32_t div255_round(std::uint32_t t) noexcept {
-    return ((t + 128U) + ((t + 127U) >> 8U)) >> 8U;
 }
 
 struct DistanceBounds8 {
@@ -157,6 +144,89 @@ void rasterize_ssaa_box(Canvas& canvas,
         }
         if (run_start >= 0) {
             canvas.blend_full_span_px(run_start, cx1, py, color);
+        }
+    }
+}
+
+struct MirroredCornerBox {
+    std::int32_t x0{0};
+    std::int32_t y0{0};
+    std::int32_t x1{0};
+    std::int32_t y1{0};
+    bool flip_x{false};
+    bool flip_y{false};
+};
+
+template <typename Contains>
+void rasterize_mirrored_corner_coverage(Canvas& canvas,
+                                        const std::array<MirroredCornerBox, 4>& boxes,
+                                        std::int32_t span,
+                                        Color color,
+                                        std::int64_t corner_cx8,
+                                        std::int64_t corner_cy8,
+                                        std::int64_t outer_r8,
+                                        std::int64_t inner_r8,
+                                        Contains&& contains) noexcept {
+    std::array<std::uint8_t, 128U * 128U> coverage;
+    const std::int32_t base_x = boxes[0].x0;
+    const std::int32_t base_y = boxes[0].y0;
+    const std::int64_t outer2 = outer_r8 * outer_r8;
+    const std::int64_t inner2 = inner_r8 * inner_r8;
+    for (std::int32_t ly = 0; ly < span; ++ly) {
+        for (std::int32_t lx = 0; lx < span; ++lx) {
+            const DistanceBounds8 bounds = circle_sample_distance_bounds8(
+                base_x + lx, base_y + ly, corner_cx8, corner_cy8);
+            int hits = 0;
+            if (bounds.nearest2 <= outer2 &&
+                (inner2 == 0 || bounds.farthest2 >= inner2)) {
+                const bool clear_of_hole = inner2 == 0 || bounds.nearest2 > inner2;
+                hits = bounds.farthest2 <= outer2 && clear_of_hole ? 16 : 0;
+                if (hits == 0) {
+                    for (int sy = 0; sy < 4; ++sy) {
+                        const std::int64_t sy8 =
+                            static_cast<std::int64_t>(base_y + ly) * 8 + sy * 2 + 1;
+                        for (int sx = 0; sx < 4; ++sx) {
+                            const std::int64_t sx8 =
+                                static_cast<std::int64_t>(base_x + lx) * 8 + sx * 2 + 1;
+                            if (contains(sx8, sy8)) {
+                                ++hits;
+                            }
+                        }
+                    }
+                }
+            }
+            coverage[static_cast<std::size_t>(ly * span + lx)] = coverage_from_hits_16(hits);
+        }
+    }
+
+    for (const MirroredCornerBox& box : boxes) {
+        const std::int32_t cx0 = std::max<std::int32_t>(0, box.x0);
+        const std::int32_t cy0 = std::max<std::int32_t>(0, box.y0);
+        const std::int32_t cx1 = std::min<std::int32_t>(canvas.width_px(), box.x1);
+        const std::int32_t cy1 = std::min<std::int32_t>(canvas.height_px(), box.y1);
+        for (std::int32_t py = cy0; py < cy1; ++py) {
+            std::int32_t run_start = -1;
+            for (std::int32_t px = cx0; px < cx1; ++px) {
+                std::int32_t lx = px - box.x0;
+                std::int32_t ly = py - box.y0;
+                if (box.flip_x) lx = span - 1 - lx;
+                if (box.flip_y) ly = span - 1 - ly;
+                const std::uint8_t cov = coverage[static_cast<std::size_t>(ly * span + lx)];
+                if (cov == 255U) {
+                    if (run_start < 0) run_start = px;
+                    continue;
+                }
+                if (run_start >= 0) {
+                    canvas.blend_full_span_px(run_start, px, py, color);
+                    run_start = -1;
+                }
+                if (cov != 0U) {
+                    canvas.blend_pixel_px(px, py, color, cov);
+                }
+            }
+            if (run_start >= 0) {
+                canvas.blend_full_span_px(run_start, cx1, py, color);
+            }
         }
     }
 }
@@ -276,7 +346,7 @@ void Canvas::blend_uncovered_px(std::uint32_t& dst_px,
     if (coverage == 0U) {
         return;
     }
-    const std::uint32_t eff_alpha = div255_round(
+    const std::uint32_t eff_alpha = detail::div255_round(
         static_cast<std::uint32_t>(coverage) * static_cast<std::uint32_t>(color.a));
     if (eff_alpha == 0U) {
         return;
@@ -285,17 +355,9 @@ void Canvas::blend_uncovered_px(std::uint32_t& dst_px,
         dst_px = Color{color.r, color.g, color.b, 255}.to_abgr8888();
         return;
     }
-    const std::uint32_t dst_r = dst_px & 0xFFU;
-    const std::uint32_t dst_g = (dst_px >> 8U) & 0xFFU;
-    const std::uint32_t dst_b = (dst_px >> 16U) & 0xFFU;
-    const std::uint32_t inv = 255U - eff_alpha;
-    const auto out_r = static_cast<std::uint8_t>(
-        div255_round(dst_r * inv + static_cast<std::uint32_t>(color.r) * eff_alpha));
-    const auto out_g = static_cast<std::uint8_t>(
-        div255_round(dst_g * inv + static_cast<std::uint32_t>(color.g) * eff_alpha));
-    const auto out_b = static_cast<std::uint8_t>(
-        div255_round(dst_b * inv + static_cast<std::uint32_t>(color.b) * eff_alpha));
-    dst_px = Color{out_r, out_g, out_b, 255}.to_abgr8888();
+    const std::uint32_t src_rb = static_cast<std::uint32_t>(color.r) |
+                                 (static_cast<std::uint32_t>(color.b) << 16U);
+    dst_px = detail::blend_uncovered_word(dst_px, src_rb, color.g, eff_alpha);
 }
 
 void Canvas::blend_pixel_px(std::int32_t x,
@@ -326,12 +388,19 @@ void Canvas::blend_full_span_px(std::int32_t x0,
     }
     std::uint32_t* row =
         pixels_ + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride_pixels_);
+    const std::uint32_t packed = color.to_abgr8888();
     if (color.a == 255U) {
-        detail::fill_span_words(row, cx0, cx1, color.to_abgr8888());
+        detail::fill_span_words(row, cx0, cx1, packed);
         return;
     }
+    if (color.a == 0U) {
+        return;
+    }
+    const std::uint32_t src_rb = static_cast<std::uint32_t>(color.r) |
+                                 (static_cast<std::uint32_t>(color.b) << 16U);
+    const std::uint32_t alpha = color.a;
     for (std::int32_t px = cx0; px < cx1; ++px) {
-        blend_uncovered_px(row[px], color, 255U);
+        row[px] = detail::blend_uncovered_word(row[px], src_rb, color.g, alpha);
     }
 }
 
@@ -354,6 +423,13 @@ void Canvas::blend_mask_px(std::int32_t x,
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
+    if (color.a == 0U) {
+        return;
+    }
+    const std::uint32_t packed = Color{color.r, color.g, color.b, 255}.to_abgr8888();
+    const std::uint32_t src_rb = static_cast<std::uint32_t>(color.r) |
+                                 (static_cast<std::uint32_t>(color.b) << 16U);
+    const std::uint32_t color_alpha = color.a;
     for (std::int32_t py = y0; py < y1; ++py) {
         const std::uint8_t* mask_row =
             coverage + (static_cast<std::size_t>(py - y) * static_cast<std::size_t>(w)) +
@@ -362,8 +438,19 @@ void Canvas::blend_mask_px(std::int32_t x,
             pixels_ + static_cast<std::size_t>(py) * static_cast<std::size_t>(stride_pixels_);
         for (std::int32_t px = x0; px < x1; ++px) {
             const std::uint8_t cov = mask_row[px - x0];
-            if (cov != 0U) {
-                blend_uncovered_px(dst_row[px], color, cov);
+            if (cov == 0U) {
+                continue;
+            }
+            if (cov == 255U && color_alpha == 255U) {
+                dst_row[px] = packed;
+                continue;
+            }
+            const std::uint32_t eff_alpha = color_alpha == 255U
+                                                ? cov
+                                                : detail::div255_round(cov * color_alpha);
+            if (eff_alpha != 0U) {
+                dst_row[px] =
+                    detail::blend_uncovered_word(dst_row[px], src_rb, color.g, eff_alpha);
             }
         }
     }
@@ -467,6 +554,18 @@ void Canvas::fill_logical_rounded_rect(std::int32_t x,
     auto contains = [&](std::int64_t sx8, std::int64_t sy8) {
         return inside_rounded_rect_sub8(sx8, sy8, x0_8, y0_8, x1_8, y1_8, r8);
     };
+    if (r <= 128) {
+        const std::array<MirroredCornerBox, 4> boxes{{
+            {x0, y0, x0 + r, y0 + r, false, false},
+            {x1 - r, y0, x1, y0 + r, true, false},
+            {x0, y1 - r, x0 + r, y1, false, true},
+            {x1 - r, y1 - r, x1, y1, true, true},
+        }};
+        rasterize_mirrored_corner_coverage(*this, boxes, r, color, x0_8 + r8, y0_8 + r8, r8, 0,
+                                            contains);
+        return;
+    }
+
     const std::int64_t r2_8 = r8 * r8;
     auto draw_corner_box = [&](std::int32_t bx0, std::int32_t by0, std::int32_t bx1,
                                std::int32_t by1, std::int64_t corner_cx8,
@@ -535,6 +634,17 @@ void Canvas::draw_logical_rounded_border(std::int32_t x,
     };
 
     const std::int32_t span = std::max(r, t);
+    if (span <= 128) {
+        const std::array<MirroredCornerBox, 4> boxes{{
+            {x0, y0, x0 + span, y0 + span, false, false},
+            {x1 - span, y0, x1, y0 + span, true, false},
+            {x0, y1 - span, x0 + span, y1, false, true},
+            {x1 - span, y1 - span, x1, y1, true, true},
+        }};
+        rasterize_mirrored_corner_coverage(*this, boxes, span, color, x0_8 + r8, y0_8 + r8,
+                                            r8, r_in_8, contains);
+        return;
+    }
     draw_corner_box(x0, y0, x0 + span, y0 + span, x0_8 + r8, y0_8 + r8);
     draw_corner_box(x1 - span, y0, x1, y0 + span, x1_8 - r8, y0_8 + r8);
     draw_corner_box(x0, y1 - span, x0 + span, y1, x0_8 + r8, y1_8 - r8);
@@ -663,9 +773,140 @@ void Canvas::draw_logical_circle(std::int32_t cx,
         const std::int64_t d2 = ddx * ddx + ddy * ddy;
         return d2 <= r_out2 && d2 >= r_in2;
     };
-    const CircleRejection8 reject{cx8, cy8, r_out2, r_in2};
-    rasterize_ssaa_box(*this, pcx - pr - 1, pcy - pr - 1, pcx + pr + 2, pcy + pr + 2,
-                       color, contains, &reject);
+
+    const std::int32_t cx0 = std::max<std::int32_t>(0, pcx - pr - 1);
+    const std::int32_t cy0 = std::max<std::int32_t>(0, pcy - pr - 1);
+    const std::int32_t cx1 = std::min<std::int32_t>(width_px_, pcx + pr + 2);
+    const std::int32_t cy1 = std::min<std::int32_t>(height_px_, pcy + pr + 2);
+    struct Span {
+        std::int32_t x0{0};
+        std::int32_t x1{0};
+    };
+    for (std::int32_t py = cy0; py < cy1; ++py) {
+        const std::int64_t y0 = static_cast<std::int64_t>(py) * 8 + 1;
+        const std::int64_t y1v = y0 + 6;
+        const std::int64_t nearest_y = std::clamp(cy8, y0, y1v);
+        const std::int64_t ndy = cy8 - nearest_y;
+        const std::int64_t fdy =
+            std::max(std::llabs(cy8 - y0), std::llabs(cy8 - y1v));
+        if (ndy * ndy > r_out2) {
+            continue;
+        }
+        const std::int64_t scan_x =
+            detail::isqrt_floor(r_out2 - ndy * ndy);
+        std::int32_t scan_lo = static_cast<std::int32_t>(
+            detail::ceil_div8(cx8 - scan_x - 7));
+        std::int32_t scan_hi = static_cast<std::int32_t>(
+            detail::floor_div8(cx8 + scan_x - 1) + 1);
+        scan_lo = std::clamp(scan_lo, cx0, cx1);
+        scan_hi = std::clamp(scan_hi, cx0, cx1);
+        if (scan_lo >= scan_hi) {
+            continue;
+        }
+
+        std::int32_t outer_lo = scan_hi;
+        std::int32_t outer_hi = scan_lo;
+        if (fdy * fdy <= r_out2) {
+            const std::int64_t fx = detail::isqrt_floor(r_out2 - fdy * fdy);
+            const std::int64_t x0lo = cx8 - fx;
+            const std::int64_t x0hi = cx8 + fx - 6;
+            if (x0lo <= x0hi) {
+                outer_lo = static_cast<std::int32_t>(detail::ceil_div8(x0lo - 1));
+                outer_hi = static_cast<std::int32_t>(detail::floor_div8(x0hi - 1)) + 1;
+                outer_lo = std::clamp(outer_lo, scan_lo, scan_hi);
+                outer_hi = std::clamp(outer_hi, scan_lo, scan_hi);
+            }
+        }
+
+        std::int32_t inner_lo = scan_hi;
+        std::int32_t inner_hi = scan_lo;
+        if (r_in2 > 0 && ndy * ndy < r_in2) {
+            const std::int64_t ix = detail::isqrt_floor(r_in2 - ndy * ndy - 1);
+            inner_lo = static_cast<std::int32_t>(
+                detail::ceil_div8(cx8 - ix - 7));
+            inner_hi = static_cast<std::int32_t>(
+                detail::floor_div8(cx8 + ix - 1) + 1);
+            inner_lo = std::clamp(inner_lo, scan_lo, scan_hi);
+            inner_hi = std::clamp(inner_hi, scan_lo, scan_hi);
+        }
+
+        std::int32_t hole_lo = scan_hi;
+        std::int32_t hole_hi = scan_lo;
+        if (r_in2 > 0 && fdy * fdy < r_in2) {
+            const std::int64_t hx = detail::isqrt_floor(r_in2 - fdy * fdy - 1);
+            hole_lo = static_cast<std::int32_t>(
+                detail::ceil_div8(cx8 - hx - 1));
+            hole_hi = static_cast<std::int32_t>(
+                detail::floor_div8(cx8 + hx - 7) + 1);
+            hole_lo = std::clamp(hole_lo, scan_lo, scan_hi);
+            hole_hi = std::clamp(hole_hi, scan_lo, scan_hi);
+        }
+
+        Span full[2]{};
+        int full_count = 0;
+        if (outer_lo < outer_hi) {
+            if (inner_lo >= inner_hi) {
+                full[full_count++] = {outer_lo, outer_hi};
+            } else {
+                if (outer_lo < std::min(outer_hi, inner_lo)) {
+                    full[full_count++] = {outer_lo, std::min(outer_hi, inner_lo)};
+                }
+                if (std::max(outer_lo, inner_hi) < outer_hi) {
+                    full[full_count++] = {std::max(outer_lo, inner_hi), outer_hi};
+                }
+            }
+        }
+        for (int i = 0; i < full_count; ++i) {
+            blend_full_span_px(full[i].x0, full[i].x1, py, color);
+        }
+
+        Span blocked[3]{};
+        int blocked_count = 0;
+        for (int i = 0; i < full_count; ++i) {
+            blocked[blocked_count++] = full[i];
+        }
+        if (hole_lo < hole_hi) {
+            blocked[blocked_count++] = {hole_lo, hole_hi};
+        }
+        for (int i = 0; i + 1 < blocked_count; ++i) {
+            for (int j = i + 1; j < blocked_count; ++j) {
+                if (blocked[j].x0 < blocked[i].x0) {
+                    const Span tmp = blocked[i];
+                    blocked[i] = blocked[j];
+                    blocked[j] = tmp;
+                }
+            }
+        }
+
+        std::int32_t edge_lo = scan_lo;
+        auto evaluate_edge = [&](std::int32_t x0e, std::int32_t x1e) {
+            for (std::int32_t px = x0e; px < x1e; ++px) {
+                int hits = 0;
+                for (int sy = 0; sy < 4; ++sy) {
+                    const std::int64_t sy8 = static_cast<std::int64_t>(py) * 8 + sy * 2 + 1;
+                    for (int sx = 0; sx < 4; ++sx) {
+                        const std::int64_t sx8 = static_cast<std::int64_t>(px) * 8 + sx * 2 + 1;
+                        if (contains(sx8, sy8)) {
+                            ++hits;
+                        }
+                    }
+                }
+                if (hits > 0) {
+                    blend_pixel_px(px, py, color, coverage_from_hits_16(hits));
+                }
+            }
+        };
+        for (int i = 0; i < blocked_count; ++i) {
+            const std::int32_t end = std::min(blocked[i].x0, scan_hi);
+            if (edge_lo < end) {
+                evaluate_edge(edge_lo, end);
+            }
+            edge_lo = std::max(edge_lo, blocked[i].x1);
+        }
+        if (edge_lo < scan_hi) {
+            evaluate_edge(edge_lo, scan_hi);
+        }
+    }
 }
 
 }  // namespace kaibench::ui

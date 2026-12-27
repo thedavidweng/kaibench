@@ -12,6 +12,7 @@
 #include "platform/system_probes.hpp"
 #include "report/report_store.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -24,14 +25,30 @@ class Fingerprint {
 public:
     void raw(const void* data, std::size_t size) {
         const auto* p = static_cast<const unsigned char*>(data);
-        for (std::size_t i = 0; i < size; ++i) {
-            h_ = (h_ ^ p[i]) * 1099511628211ULL;
+        std::size_t remaining = size;
+        while (remaining >= sizeof(std::uint64_t)) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, p, sizeof(word));
+            mix_word(word);
+            p += sizeof(word);
+            remaining -= sizeof(word);
         }
+        if (remaining != 0U) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, p, remaining);
+            mix_word(word);
+        }
+        mix_word(size);
     }
-    void u64(std::uint64_t v) { raw(&v, sizeof(v)); }
-    void u32(std::uint32_t v) { raw(&v, sizeof(v)); }
-    void i32(std::int32_t v) { raw(&v, sizeof(v)); }
-    void dbl(double v) { raw(&v, sizeof(v)); }
+    void u64(std::uint64_t v) { mix_word(v); }
+    void u32(std::uint32_t v) { mix_word(v); }
+    void i32(std::int32_t v) { mix_word(static_cast<std::uint32_t>(v)); }
+    void dbl(double v) {
+        std::uint64_t bits = 0;
+        static_assert(sizeof(bits) == sizeof(v));
+        std::memcpy(&bits, &v, sizeof(bits));
+        mix_word(bits);
+    }
     void boolean(bool v) { u64(v ? 1U : 0U); }
     void str(std::string_view s) {
         u64(s.size());
@@ -58,6 +75,12 @@ public:
     [[nodiscard]] std::uint64_t value() const { return h_; }
 
 private:
+    void mix_word(std::uint64_t word) {
+        h_ ^= word;
+        h_ *= 1099511628211ULL;
+        h_ ^= h_ >> 29U;
+    }
+
     std::uint64_t h_{14695981039346656037ULL};
 };
 
@@ -391,7 +414,7 @@ inline void mix_workload_result(Fingerprint& f, const bench::WorkloadResult& v) 
     }
 }
 
-inline void mix_report(Fingerprint& f, const bench::BenchmarkReport& v) {
+inline void mix_report_contents(Fingerprint& f, const bench::BenchmarkReport& v) {
     f.str(v.schema_version);
     f.str(v.run_id);
     f.str(v.suite);
@@ -423,6 +446,98 @@ inline void mix_report(Fingerprint& f, const bench::BenchmarkReport& v) {
     // host_profile detail rows are not cached (see renderer), so the optional
     // host_profile payload only contributes its presence here.
     f.boolean(v.host_profile.has_value());
+}
+
+class ReportDigestCache {
+public:
+    [[nodiscard]] const std::uint64_t* find(const bench::BenchmarkReport& report) const {
+        if (size_ == 0U) {
+            return nullptr;
+        }
+        const std::uint64_t hash = key_hash(report);
+        for (std::size_t probe = 0U; probe < kCapacity; ++probe) {
+            const Entry& entry = entries_[(hash + probe) & (kCapacity - 1U)];
+            if (!entry.occupied) {
+                return nullptr;
+            }
+            if (entry.hash == hash && entry.ptr == &report && entry.run_id == report.run_id &&
+                entry.status == report.status && entry.results_size == report.results.size()) {
+                return &entry.digest;
+            }
+        }
+        return nullptr;
+    }
+
+    void store(const bench::BenchmarkReport& report, std::uint64_t digest) {
+        const std::uint64_t hash = key_hash(report);
+        if (size_ >= kMaxEntries) {
+            for (Entry& entry : entries_) {
+                entry = Entry{};
+            }
+            size_ = 0U;
+        }
+        for (std::size_t probe = 0U; probe < kCapacity; ++probe) {
+            Entry& entry = entries_[(hash + probe) & (kCapacity - 1U)];
+            if (!entry.occupied) {
+                entry.occupied = true;
+                entry.hash = hash;
+                entry.ptr = &report;
+                entry.run_id = report.run_id;
+                entry.status = report.status;
+                entry.results_size = report.results.size();
+                entry.digest = digest;
+                ++size_;
+                return;
+            }
+            if (entry.hash == hash && entry.ptr == &report && entry.run_id == report.run_id &&
+                entry.status == report.status && entry.results_size == report.results.size()) {
+                entry.digest = digest;
+                return;
+            }
+        }
+    }
+
+private:
+    static constexpr std::size_t kCapacity = 1024U;
+    static constexpr std::size_t kMaxEntries = 512U;
+
+    struct Entry {
+        bool occupied{false};
+        std::uint64_t hash{0};
+        const void* ptr{nullptr};
+        std::string run_id{};
+        bench::RunStatus status{bench::RunStatus::Completed};
+        std::size_t results_size{0};
+        std::uint64_t digest{0};
+    };
+
+    static std::uint64_t key_hash(const bench::BenchmarkReport& report) {
+        Fingerprint f;
+        f.u64(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&report)));
+        f.str(report.run_id);
+        f.scalar_enum(report.status);
+        f.u64(report.results.size());
+        return f.value();
+    }
+
+    std::array<Entry, kCapacity> entries_{};
+    std::size_t size_{0};
+};
+
+inline std::uint64_t report_digest(const bench::BenchmarkReport& report) {
+    static ReportDigestCache cache;
+    if (const std::uint64_t* cached = cache.find(report)) {
+        return *cached;
+    }
+    Fingerprint f;
+    mix_report_contents(f, report);
+    const std::uint64_t digest = f.value();
+    cache.store(report, digest);
+    return digest;
+}
+
+inline void mix_report(Fingerprint& f, const bench::BenchmarkReport& v) {
+    f.u64(report_digest(v));
 }
 
 inline void mix_report_ptr(Fingerprint& f, const bench::BenchmarkReport* report) {
