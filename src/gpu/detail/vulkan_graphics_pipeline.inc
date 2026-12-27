@@ -707,39 +707,12 @@ private:
 
         // 1. 32x32 triangle grid mesh (2048 triangles)
         {
-            constexpr std::uint32_t kN = 32U;
-            std::vector<GfxVertex> verts;
-            std::vector<std::uint32_t> idxs;
-            verts.reserve((kN + 1U) * (kN + 1U));
-            idxs.reserve(kN * kN * 6U);
-            for (std::uint32_t y = 0U; y <= kN; ++y) {
-                const float v = static_cast<float>(y) / static_cast<float>(kN);
-                const float ny = v * 2.0f - 1.0f;
-                for (std::uint32_t x = 0U; x <= kN; ++x) {
-                    const float u = static_cast<float>(x) / static_cast<float>(kN);
-                    const float nx = u * 2.0f - 1.0f;
-                    verts.push_back(GfxVertex{nx, ny, 0.0f, 0.0f, 0.0f, 1.0f, u, v});
-                }
-            }
-            for (std::uint32_t y = 0U; y < kN; ++y) {
-                for (std::uint32_t x = 0U; x < kN; ++x) {
-                    const std::uint32_t i0 = y * (kN + 1U) + x;
-                    const std::uint32_t i1 = i0 + 1U;
-                    const std::uint32_t i2 = i0 + (kN + 1U);
-                    const std::uint32_t i3 = i2 + 1U;
-                    idxs.push_back(i0);
-                    idxs.push_back(i1);
-                    idxs.push_back(i3);
-                    idxs.push_back(i0);
-                    idxs.push_back(i3);
-                    idxs.push_back(i2);
-                }
-            }
-            grid_index_count_ = static_cast<std::uint32_t>(idxs.size());
+            const GfxMeshData& mesh = cached_grid_mesh();
+            grid_index_count_ = static_cast<std::uint32_t>(mesh.idxs.size());
             std::uint64_t alloc_v = 0ULL;
             std::uint64_t alloc_i = 0ULL;
-            if (auto err = upload_device_buffer(verts.data(),
-                                                verts.size() * sizeof(GfxVertex),
+            if (auto err = upload_device_buffer(mesh.verts.data(),
+                                                mesh.verts.size() * sizeof(GfxVertex),
                                                 VulkanBufferKind::VertexBuffer,
                                                 grid_vbo_,
                                                 grid_vbo_mem_,
@@ -748,8 +721,8 @@ private:
                 return err;
             }
             total_asset_bytes += alloc_v;
-            if (auto err = upload_device_buffer(idxs.data(),
-                                                idxs.size() * sizeof(std::uint32_t),
+            if (auto err = upload_device_buffer(mesh.idxs.data(),
+                                                mesh.idxs.size() * sizeof(std::uint32_t),
                                                 VulkanBufferKind::IndexBuffer,
                                                 grid_ibo_,
                                                 grid_ibo_mem_,
@@ -762,24 +735,26 @@ private:
 
         // 2. Fullscreen quad
         {
-            const GfxVertex verts[4] = {
-                {-1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
-                { 1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
-                { 1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
-                {-1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
-            };
-            const std::uint32_t idxs[6] = {0U, 1U, 2U, 0U, 2U, 3U};
-            quad_index_count_ = 6U;
+            const GfxMeshData& mesh = cached_fullscreen_quad_mesh();
+            quad_index_count_ = static_cast<std::uint32_t>(mesh.idxs.size());
             std::uint64_t alloc_v = 0ULL;
             std::uint64_t alloc_i = 0ULL;
-            if (auto err = upload_device_buffer(verts, sizeof(verts), VulkanBufferKind::VertexBuffer,
-                                                quad_vbo_, quad_vbo_mem_, alloc_v)) {
+            if (auto err = upload_device_buffer(mesh.verts.data(),
+                                                mesh.verts.size() * sizeof(GfxVertex),
+                                                VulkanBufferKind::VertexBuffer,
+                                                quad_vbo_,
+                                                quad_vbo_mem_,
+                                                alloc_v)) {
                 release_graphics_assets();
                 return err;
             }
             total_asset_bytes += alloc_v;
-            if (auto err = upload_device_buffer(idxs, sizeof(idxs), VulkanBufferKind::IndexBuffer,
-                                                quad_ibo_, quad_ibo_mem_, alloc_i)) {
+            if (auto err = upload_device_buffer(mesh.idxs.data(),
+                                                mesh.idxs.size() * sizeof(std::uint32_t),
+                                                VulkanBufferKind::IndexBuffer,
+                                                quad_ibo_,
+                                                quad_ibo_mem_,
+                                                alloc_i)) {
                 release_graphics_assets();
                 return err;
             }
@@ -788,46 +763,12 @@ private:
 
         // 3. Technical UV-sphere mesh (64x32 = 4096 triangles)
         {
-            constexpr std::uint32_t kLon = 64U;
-            constexpr std::uint32_t kLat = 32U;
-            constexpr float kPi = 3.14159265358979f;
-            std::vector<GfxVertex> verts;
-            std::vector<std::uint32_t> idxs;
-            verts.reserve((kLon + 1U) * (kLat + 1U));
-            idxs.reserve(kLon * kLat * 6U);
-            for (std::uint32_t la = 0U; la <= kLat; ++la) {
-                const float v = static_cast<float>(la) / static_cast<float>(kLat);
-                const float theta = v * kPi;
-                const float st = std::sin(theta);
-                const float ct = std::cos(theta);
-                for (std::uint32_t lo = 0U; lo <= kLon; ++lo) {
-                    const float u = static_cast<float>(lo) / static_cast<float>(kLon);
-                    const float phi = u * 2.0f * kPi;
-                    const float x = st * std::cos(phi);
-                    const float y = st * std::sin(phi);
-                    const float z = ct;
-                    verts.push_back(GfxVertex{x, y, z, x, y, z, u, v});
-                }
-            }
-            for (std::uint32_t la = 0U; la < kLat; ++la) {
-                for (std::uint32_t lo = 0U; lo < kLon; ++lo) {
-                    const std::uint32_t i0 = la * (kLon + 1U) + lo;
-                    const std::uint32_t i1 = i0 + 1U;
-                    const std::uint32_t i2 = i0 + (kLon + 1U);
-                    const std::uint32_t i3 = i2 + 1U;
-                    idxs.push_back(i0);
-                    idxs.push_back(i1);
-                    idxs.push_back(i3);
-                    idxs.push_back(i0);
-                    idxs.push_back(i3);
-                    idxs.push_back(i2);
-                }
-            }
-            sphere_index_count_ = static_cast<std::uint32_t>(idxs.size());
+            const GfxMeshData& mesh = cached_uv_sphere_mesh();
+            sphere_index_count_ = static_cast<std::uint32_t>(mesh.idxs.size());
             std::uint64_t alloc_v = 0ULL;
             std::uint64_t alloc_i = 0ULL;
-            if (auto err = upload_device_buffer(verts.data(),
-                                                verts.size() * sizeof(GfxVertex),
+            if (auto err = upload_device_buffer(mesh.verts.data(),
+                                                mesh.verts.size() * sizeof(GfxVertex),
                                                 VulkanBufferKind::VertexBuffer,
                                                 sphere_vbo_,
                                                 sphere_vbo_mem_,
@@ -836,8 +777,8 @@ private:
                 return err;
             }
             total_asset_bytes += alloc_v;
-            if (auto err = upload_device_buffer(idxs.data(),
-                                                idxs.size() * sizeof(std::uint32_t),
+            if (auto err = upload_device_buffer(mesh.idxs.data(),
+                                                mesh.idxs.size() * sizeof(std::uint32_t),
                                                 VulkanBufferKind::IndexBuffer,
                                                 sphere_ibo_,
                                                 sphere_ibo_mem_,

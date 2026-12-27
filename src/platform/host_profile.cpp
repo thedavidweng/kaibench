@@ -29,7 +29,8 @@ bool align_up_u64(std::uint64_t value, std::uint64_t alignment, std::uint64_t& o
         out = value;
         return true;
     }
-    const std::uint64_t rem = value % alignment;
+    const bool power_of_two = (alignment & (alignment - 1ULL)) == 0ULL;
+    const std::uint64_t rem = power_of_two ? (value & (alignment - 1ULL)) : (value % alignment);
     if (rem == 0ULL) {
         out = value;
         return true;
@@ -40,6 +41,9 @@ bool align_up_u64(std::uint64_t value, std::uint64_t alignment, std::uint64_t& o
 std::uint64_t align_down_u64(std::uint64_t value, std::uint64_t alignment) noexcept {
     if (alignment <= 1ULL) {
         return value;
+    }
+    if ((alignment & (alignment - 1ULL)) == 0ULL) {
+        return value & ~(alignment - 1ULL);
     }
     return value - (value % alignment);
 }
@@ -75,20 +79,13 @@ std::uint64_t aligned_free_in_span(std::uint64_t base,
     return hi - lo;
 }
 
-ProbeValue<std::uint64_t> unavailable_u64(std::string_view source) {
-    return ProbeValue<std::uint64_t>::failed(ProbeStatus::Unavailable, 0U, std::string(source), "");
-}
-
-ProbeValue<std::uint32_t> unavailable_u32(std::string_view source) {
-    return ProbeValue<std::uint32_t>::failed(ProbeStatus::Unavailable, 0U, std::string(source), "");
-}
-
-ProbeValue<std::int32_t> unavailable_i32(std::string_view source) {
-    return ProbeValue<std::int32_t>::failed(ProbeStatus::Unavailable, 0U, std::string(source), "");
+template <typename T>
+ProbeValue<T> unavailable_probe(std::string_view source) {
+    return ProbeValue<T>::failed(ProbeStatus::Unavailable, 0U, std::string(source), "");
 }
 
 void fill_unavailable_limits(HostSnapshot& snap, std::string_view source) {
-    const auto missing = unavailable_u64(source);
+    const auto missing = unavailable_probe<std::uint64_t>(source);
     for (HostKernelLimit* limit : {&snap.thread_limit, &snap.event_limit, &snap.transfer_memory_limit,
                                    &snap.session_limit, &snap.memory_limit}) {
         limit->limit = missing;
@@ -426,24 +423,24 @@ std::optional<std::string> format_program_id_hex(std::uint64_t program_id) {
 
 HostSnapshot unavailable_host_snapshot(std::string_view source) {
     HostSnapshot snap{};
-    snap.physical_memory_bytes = unavailable_u64(source);
-    snap.physical_memory_used_bytes = unavailable_u64(source);
-    snap.physical_memory_remaining_bytes = unavailable_u64(source);
-    snap.non_system_memory_bytes = unavailable_u64(source);
-    snap.non_system_memory_used_bytes = unavailable_u64(source);
-    snap.heap_override_bytes = unavailable_u64(source);
-    snap.allocator_total_bytes = unavailable_u64(source);
-    snap.allocator_free_bytes = unavailable_u64(source);
+    snap.physical_memory_bytes = unavailable_probe<std::uint64_t>(source);
+    snap.physical_memory_used_bytes = unavailable_probe<std::uint64_t>(source);
+    snap.physical_memory_remaining_bytes = unavailable_probe<std::uint64_t>(source);
+    snap.non_system_memory_bytes = unavailable_probe<std::uint64_t>(source);
+    snap.non_system_memory_used_bytes = unavailable_probe<std::uint64_t>(source);
+    snap.heap_override_bytes = unavailable_probe<std::uint64_t>(source);
+    snap.allocator_total_bytes = unavailable_probe<std::uint64_t>(source);
+    snap.allocator_free_bytes = unavailable_probe<std::uint64_t>(source);
     snap.allocator_largest_free_block_bytes = ProbeValue<std::uint64_t>::failed(
         ProbeStatus::Unsupported, 0U, std::string(source), "Largest free block was not queried");
-    snap.kernel_resource_limit = unavailable_u64(source);
-    snap.kernel_resource_used = unavailable_u64(source);
-    snap.available_thread_count = unavailable_u32(source);
-    snap.core_mask = unavailable_u64(source);
-    snap.core_count = unavailable_u32(source);
-    snap.preferred_core = unavailable_i32(source);
-    snap.affinity_mask = unavailable_u64(source);
-    snap.priority_mask = unavailable_u64(source);
+    snap.kernel_resource_limit = unavailable_probe<std::uint64_t>(source);
+    snap.kernel_resource_used = unavailable_probe<std::uint64_t>(source);
+    snap.available_thread_count = unavailable_probe<std::uint32_t>(source);
+    snap.core_mask = unavailable_probe<std::uint64_t>(source);
+    snap.core_count = unavailable_probe<std::uint32_t>(source);
+    snap.preferred_core = unavailable_probe<std::int32_t>(source);
+    snap.affinity_mask = unavailable_probe<std::uint64_t>(source);
+    snap.priority_mask = unavailable_probe<std::uint64_t>(source);
     fill_unavailable_limits(snap, source);
     snap.address_space.alignment_bytes = kHostAddressAlignmentBytes;
     snap.address_space.margin_bytes = kHostAddressMarginBytes;
